@@ -1,17 +1,26 @@
 import { randomInt } from 'crypto';
+import { fileURLToPath } from 'node:url';
+
+export const CAPTCHA_CHARACTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const FONT_FAMILY = 'Snoojote CAPTCHA';
+const FONT_PATH = fileURLToPath(new URL('../assets/DejaVuSansMono-Bold.ttf', import.meta.url));
+let fontRegistered = false;
 
 export class CaptchaService {
     public generateCaptchaText(length = 5): string {
-        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
         let result = '';
         for (let i = 0; i < length; i++) {
-            result += chars.charAt(randomInt(chars.length));
+            result += CAPTCHA_CHARACTERS.charAt(randomInt(CAPTCHA_CHARACTERS.length));
         }
         return result;
     }
 
     public async drawCaptchaImage(text: string): Promise<Buffer> {
         const { default: Canvas } = await import('canvas');
+        if (!fontRegistered) {
+            Canvas.registerFont(FONT_PATH, { family: FONT_FAMILY, weight: 'bold' });
+            fontRegistered = true;
+        }
         const width = 400;
         const height = 150;
         const canvas = Canvas.createCanvas(width, height);
@@ -32,16 +41,17 @@ export class CaptchaService {
         }
 
         // Text
-        ctx.font = 'bold 60px sans-serif';
+        ctx.font = `bold 60px "${FONT_FAMILY}"`;
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
 
-        const startX = width / 2 - text.length * 20;
+        const spacing = 48;
+        const startX = (width - (text.length - 1) * spacing) / 2;
         for (let i = 0; i < text.length; i++) {
             ctx.save();
             const rotation = (Math.random() - 0.5) * 0.4;
-            ctx.translate(startX + i * 40, height / 2);
+            ctx.translate(startX + i * spacing, height / 2);
             ctx.rotate(rotation);
             ctx.fillText(text[i], 0, 0);
             ctx.restore();
