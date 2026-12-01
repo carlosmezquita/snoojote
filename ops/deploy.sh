@@ -50,6 +50,7 @@ mkdir "$stage/release"
 git archive "$sha" | tar -x -C "$stage/release"
 (cd "$stage/release" && bun install --frozen-lockfile)
 [[ -d "$stage/release/node_modules" && -d node_modules ]]
+(cd "$stage/release" && bun test ./test/captchaRendering.test.ts)
 
 wait_ready() {
     local offset=$1

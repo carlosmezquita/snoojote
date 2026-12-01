@@ -42,6 +42,10 @@ case "$name" in
             mkdir node_modules
             touch node_modules/prepared
         fi
+        if [[ "$1" == test ]]; then
+            [[ "$(cat "$FIXTURE/service")" == running && "$PWD" == */release ]]
+            [[ "$SCENARIO" != captcha ]] || exit 1
+        fi
         if [[ ${SCENARIO:-} == commands && "$1" == run ]]; then exit 1; fi ;;
     sqlite3)
         if [[ "$1" == -cmd ]]; then
@@ -66,7 +70,7 @@ MOCK
 chmod +x "$fixture/bin/mock"
 for command in git sudo bun sqlite3 sleep; do ln -s mock "$fixture/bin/$command"; done
 
-for scenario in success docs dirty schema install startup commands guard_offline guard_success guard_startup guard_drain; do
+for scenario in success docs dirty schema install captcha startup commands guard_offline guard_success guard_startup guard_drain; do
     export SCENARIO=$scenario
     mkdir -p "$fixture/app/.git" "$fixture/app/config" "$fixture/app/data" "$fixture/app/logs"
     mkdir -p "$fixture/app/node_modules"
@@ -98,8 +102,11 @@ for scenario in success docs dirty schema install startup commands guard_offline
     else
         [[ "$result" != 0 && $(cat "$fixture/revision") == "$OLD_SHA" ]]
         [[ -f "$fixture/app/node_modules/original" && ! -e "$fixture/app/node_modules/prepared" ]]
-        if [[ "$scenario" == dirty || "$scenario" == schema || "$scenario" == install || "$scenario" == guard_offline || "$scenario" == guard_drain ]]; then
+        if [[ "$scenario" == dirty || "$scenario" == schema || "$scenario" == install || "$scenario" == captcha || "$scenario" == guard_offline || "$scenario" == guard_drain ]]; then
             if grep -q 'systemctl stop' "$fixture/calls"; then exit 1; fi
+            if [[ "$scenario" == captcha ]]; then
+                grep -Fxq 'bun test ./test/captchaRendering.test.ts' "$fixture/calls"
+            fi
         else
             grep -q 'Previous code restored' "$fixture/output"
         fi

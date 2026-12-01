@@ -44,7 +44,7 @@
         "discord.js": "^14.28.1",
         "dotenv": "^18.0.9",
         "drizzle-orm": "^0.45.4",
-        "glob": "^14.0.2",
+        "glob": "^14.0.6",
         "node-cron": "^4.6.0",
         "winston": "^3.19.0",
         "zod": "^4.6.7"
@@ -70,10 +70,11 @@
     ],
     "overrides": {
         "brace-expansion": "5.0.12",
+        "cross-spawn": "7.1.0",
         "esbuild": "0.28.1",
-        "minimatch": "11.0.5",
+        "minimatch": "11.0.10",
         "undici": "6.29.1",
         "uuid": "11.1.1",
-        "ws": "8.21.0"
+        "ws": "8.23.1"
     }
 }
