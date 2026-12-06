@@ -13,6 +13,7 @@ import { execute as inviteDelete } from '../features/moderation/events/inviteDel
 import { execute as welcome } from '../features/welcome/events/guildMemberAdd.js';
 import { execute as requesterJoin } from '../features/tickets/events/requesterJoin.js';
 import { execute as requesterLeave } from '../features/tickets/events/requesterLeave.js';
+import { execute as verificationLeave } from '../features/moderation/events/verificationLeave.js';
 import 'dotenv/config';
 import voiceUpdates from '../features/economy/events/voiceStateUpdate.js';
 import { execute as startVoice } from '../features/economy/events/voiceReady.js';
@@ -103,6 +104,9 @@ client.on(Events.GuildMemberRemove, (member) => {
     if (shadow || member.guild.id !== config.guildId) return;
     void requesterLeave(member).catch((error) =>
         logger.error('Standby requester leave failed', { error }),
+    );
+    void verificationLeave(member).catch((error) =>
+        logger.error('Standby verification departure check failed', { error }),
     );
 });
 client.on(Events.GuildMemberAdd, (member) => {

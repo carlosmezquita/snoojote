@@ -568,6 +568,11 @@ export class VerificationService {
             if (ms <= 0) return;
             const tid = setTimeout(async () => {
                 try {
+                    if (
+                        state.membership &&
+                        readVerification(state.membership)?.status !== 'pending'
+                    )
+                        return;
                     if (state.warningMsgId) {
                         const existingMsg = await channel.messages
                             .fetch(state.warningMsgId)
