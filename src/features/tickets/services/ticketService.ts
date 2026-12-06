@@ -6,6 +6,7 @@ import {
     ButtonStyle,
     ChannelType,
     type Guild,
+    type Message,
     PermissionFlagsBits,
     type TextChannel,
     type User,
@@ -13,7 +14,7 @@ import {
 } from 'discord.js';
 import { and, count, eq, inArray, isNull, or } from 'drizzle-orm';
 import db, { sqlite } from '../../../database/db.js';
-import { tickets } from '../../../database/schema.js';
+import { tickets, ticketArchiveReceipts } from '../../../database/schema.js';
 import { config } from '../../../config.js';
 import { createEmbed, Colors } from '../../../shared/utils/embeds.js';
 import { DMService } from '../../../shared/services/DMService.js';
@@ -22,7 +23,7 @@ import logger from '../../../utils/logger.js';
 import { formatDuration } from './waitTimeEstimator.js';
 import { getTicketStaffRoleIds } from '../utils/ticketStaff.js';
 import { archiveProblem } from '../utils/archivePolicy.js';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID, type Hash } from 'crypto';
 import responseTimeService from './responseTimeService.js';
 import { SerialQueue } from '../../../shared/services/SerialQueue.js';
 import { finishInitialWait, preserveLegacyWaitBoundary } from './ticketWaitLifecycle.js';
@@ -46,7 +47,23 @@ const transcriptByteLimit = 8 * 1024 * 1024;
 const transcriptPageLimit = 100;
 
 type TicketRecord = typeof tickets.$inferSelect;
+type ArchiveReceipt = typeof ticketArchiveReceipts.$inferSelect;
 type TranscriptAttachment = { messageId: string; attachment: TicketAttachment };
+
+// Discord also refreshes attachment signatures inside embed image URLs.
+function stableEmbedField(key: string, value: unknown) {
+    if (
+        typeof value !== 'string' ||
+        !['url', 'proxy_url', 'icon_url', 'proxy_icon_url'].includes(key) ||
+        !/^https:\/\/(cdn\.discordapp\.com|media\.discordapp\.net)\/(ephemeral-)?attachments\//.test(
+            value,
+        )
+    )
+        return value;
+    const url = new URL(value);
+    for (const name of ['ex', 'is', 'hm']) url.searchParams.delete(name);
+    return url.href;
+}
 
 type ResponseTimes = Pick<
     typeof responseTimeService,
@@ -413,11 +430,23 @@ export class TicketService {
         if (ticket.status === 'closed') return;
         // A failed or oversized export must leave the ticket open and recoverable.
         const attachments = new Map<string, TranscriptAttachment>();
-        const text = await this.buildTranscript(channel, attachments);
-        await this.sendTranscriptToLog(channel, ticket, closer, reason, text, attachments);
+        const { text, fingerprint } = await this.buildTranscript(channel, attachments);
+        const archive = await this.sendTranscriptToLog(
+            channel,
+            ticket,
+            closer,
+            reason,
+            text,
+            attachments,
+        );
         await this.setRequesterWriting(channel, ticket.userId, false);
         const closedAt = new Date();
         db.transaction((tx) => {
+            const receipt = { ticketId: ticket.id, fingerprint, noticeId: null, ...archive };
+            tx.insert(ticketArchiveReceipts)
+                .values(receipt)
+                .onConflictDoUpdate({ target: ticketArchiveReceipts.ticketId, set: receipt })
+                .run();
             tx.update(tickets)
                 .set({
                     status: 'closed',
@@ -435,11 +464,15 @@ export class TicketService {
             );
         });
 
-        await channel.send({
+        const notice = await channel.send({
             content: `🔒 Ticket cerrado por ${closer.toString()}.\n**Motivo:** ${reason}`,
             allowedMentions: { parse: [] },
             components: [this.closedTicketControls()],
         });
+        db.update(ticketArchiveReceipts)
+            .set({ noticeId: notice.id })
+            .where(eq(ticketArchiveReceipts.ticketId, ticket.id))
+            .run();
     }
 
     async reopenTicket(channel: TextChannel, actor: User): Promise<void> {
@@ -496,6 +529,7 @@ export class TicketService {
             throw error;
         });
 
+        db.delete(ticketArchiveReceipts).where(eq(ticketArchiveReceipts.ticketId, ticket.id)).run();
         await channel.send({
             content: `🔓 Ticket reabierto por ${actor.toString()}.`,
             components: [this.openTicketControls()],
@@ -512,18 +546,45 @@ export class TicketService {
 
     private async remove(channel: TextChannel, actor: User, reason: string): Promise<void> {
         const ticket = await this.requireTicket(channel);
-        const attachments = new Map<string, TranscriptAttachment>();
-        const text = await this.buildTranscript(channel, attachments);
-        await this.sendTranscriptToLog(channel, ticket, actor, reason, text, attachments);
+        const previous =
+            ticket.status === 'closed'
+                ? db
+                      .select()
+                      .from(ticketArchiveReceipts)
+                      .where(eq(ticketArchiveReceipts.ticketId, ticket.id))
+                      .get()
+                : undefined;
+        if (!previous || !(await this.canReuseArchive(channel, previous))) {
+            const attachments = new Map<string, TranscriptAttachment>();
+            const { text, fingerprint } = await this.buildTranscript(
+                channel,
+                attachments,
+                previous?.noticeId,
+            );
+            const archive = await this.sendTranscriptToLog(
+                channel,
+                ticket,
+                actor,
+                reason,
+                text,
+                attachments,
+            );
+            // A rejected Discord deletion must not cause an identical upload on retry.
+            if (previous)
+                db.update(ticketArchiveReceipts)
+                    .set({ fingerprint, ...archive })
+                    .where(eq(ticketArchiveReceipts.ticketId, ticket.id))
+                    .run();
+        }
 
-        await channel.send({
-            content: `🗑️ Eliminando ticket por ${actor.toString()}. La transcripción se ha archivado.`,
-            allowedMentions: { parse: [] },
-        });
+        // A pre-delete announcement would itself change the evidence on a failed deletion.
         await channel.delete(`Ticket deleted by ${actor.tag}`);
         // Preserve a retryable ticket when Discord rejects deletion.
         const deletedAt = new Date();
         db.transaction((tx) => {
+            tx.delete(ticketArchiveReceipts)
+                .where(eq(ticketArchiveReceipts.ticketId, ticket.id))
+                .run();
             preserveLegacyWaitBoundary(ticket, tx);
             tx.update(tickets)
                 .set({ status: 'deleted', deletedAt })
@@ -534,13 +595,76 @@ export class TicketService {
     }
 
     async generateTranscript(channel: TextChannel): Promise<string> {
-        return this.buildTranscript(channel);
+        return (await this.buildTranscript(channel)).text;
+    }
+
+    private async *history(channel: TextChannel) {
+        let before: string | undefined;
+        for (let page = 0; page < transcriptPageLimit; page++) {
+            const messages = await channel.messages.fetch({ limit: 100, before, cache: false });
+            if (!messages.size) return;
+            const oldest = messages.last()!.id;
+            if (oldest === before) throw new Error('Transcript pagination did not advance');
+            yield [...messages.values()];
+            before = oldest;
+            if (messages.size < 100) return;
+        }
+        const older = await channel.messages.fetch({ limit: 1, before, cache: false });
+        if (older.size)
+            throw new Error(
+                'Transcript exceeds 10,000 messages; export it manually before closing or deleting.',
+            );
+    }
+
+    private fingerprintPage(
+        digest: Hash,
+        messages: Message[],
+        botId: string,
+        noticeId?: string | null,
+    ) {
+        // Hash Discord's newest-first stream before reversing any page for display.
+        // The close notice shifts page boundaries and attachment signatures expire.
+        for (const msg of messages) {
+            if (
+                noticeId &&
+                msg.id === noticeId &&
+                msg.author.id === botId &&
+                !msg.webhookId &&
+                !msg.editedTimestamp &&
+                !msg.editedAt &&
+                !msg.attachments.size &&
+                !msg.embeds?.length
+            )
+                continue;
+            digest.update(
+                JSON.stringify([
+                    msg.id,
+                    msg.author.id,
+                    msg.content,
+                    msg.editedTimestamp ?? msg.editedAt,
+                    JSON.stringify(
+                        msg.embeds?.map((embed) => embed.toJSON()),
+                        stableEmbedField,
+                    ),
+                    [...msg.attachments.values()].map((a) => [
+                        a.id,
+                        a.name,
+                        a.size,
+                        a.contentType,
+                        a.description,
+                        a.spoiler,
+                    ]),
+                ]) + '\n',
+            );
+        }
     }
 
     private async buildTranscript(
         channel: TextChannel,
         archiveAttachments?: Map<string, TranscriptAttachment>,
-    ): Promise<string> {
+        noticeId?: string | null,
+    ) {
+        const digest = createHash('sha256');
         const lines: string[][] = [];
         let attachmentBytes = 0;
         const ticket = channel.id ? await this.getTicketByChannel(channel.id) : undefined;
@@ -558,17 +682,11 @@ export class TicketService {
             : '';
         const header = `Transcript for ${channel.name}\nGenerated at ${new Date().toISOString()}\n${metadata}\n`;
         let bytes = Buffer.byteLength(header, 'utf8');
-        let pages = 0;
-        let before: string | undefined;
-        while (true) {
-            if (++pages > transcriptPageLimit)
-                throw new Error(
-                    'Transcript exceeds 10,000 messages; export it manually before closing or deleting.',
-                );
-            const messages = await channel.messages.fetch({ limit: 100, before, cache: false });
-            if (messages.size === 0) break;
+        for await (const messages of this.history(channel)) {
+            if (archiveAttachments)
+                this.fingerprintPage(digest, messages, channel.client.user.id, noticeId);
             lines.unshift(
-                [...messages.values()].reverse().map((msg) => {
+                messages.reverse().map((msg) => {
                     if (archiveAttachments) {
                         for (const attachment of msg.attachments.values()) {
                             // Older releases posted transcripts into tickets. Their original archive
@@ -618,21 +736,8 @@ export class TicketService {
                     return line;
                 }),
             );
-            const oldest = messages.last()!.id;
-            if (oldest === before) throw new Error('Transcript pagination did not advance');
-            before = oldest;
-            if (messages.size < 100) break;
-            // Permit exactly 10,000 messages while bounding even an endlessly advancing history.
-            if (pages === transcriptPageLimit) {
-                const older = await channel.messages.fetch({ limit: 1, before, cache: false });
-                if (older.size)
-                    throw new Error(
-                        'Transcript exceeds 10,000 messages; export it manually before closing or deleting.',
-                    );
-                break;
-            }
         }
-        return header + lines.flat().join('');
+        return { text: header + lines.flat().join(''), fingerprint: digest.digest('hex') };
     }
 
     async recoverIncompleteTickets(guild: Guild): Promise<void> {
@@ -768,6 +873,38 @@ export class TicketService {
         return archive;
     }
 
+    private async canReuseArchive(channel: TextChannel, receipt: ArchiveReceipt) {
+        const archive = await this.requireStaffArchive(channel);
+        if (receipt.archiveChannelId !== archive.id || !receipt.files.length) return false;
+        for (const file of receipt.files) {
+            try {
+                const post = await archive.messages.fetch({
+                    message: file.messageId,
+                    force: true,
+                    cache: false,
+                });
+                if (
+                    post.id !== file.messageId ||
+                    post.channelId !== archive.id ||
+                    post.author.id !== channel.client.user.id ||
+                    post.webhookId ||
+                    !post.attachments.has(file.attachmentId)
+                )
+                    return false;
+            } catch (error) {
+                if (error && typeof error === 'object' && 'code' in error && error.code === 10008)
+                    return false;
+                throw error;
+            }
+        }
+        // Inspect the source last so messages added while checking archive files are included.
+        const digest = createHash('sha256');
+        for await (const messages of this.history(channel)) {
+            this.fingerprintPage(digest, messages, channel.client.user.id, receipt.noticeId);
+        }
+        return receipt.fingerprint === digest.digest('hex');
+    }
+
     private async sendTranscriptToLog(
         channel: TextChannel,
         ticket: TicketRecord,
@@ -775,13 +912,14 @@ export class TicketService {
         reason: string,
         transcript: string,
         attachments: ReadonlyMap<string, TranscriptAttachment>,
-    ): Promise<void> {
+    ): Promise<Pick<ArchiveReceipt, 'archiveChannelId' | 'files'>> {
         // Preflight before downloading evidence, then recheck after each external transfer.
         if (attachments.size) await this.requireStaffArchive(channel);
 
         return withAttachmentTransfer(async () => {
             try {
                 const manifest: string[] = [];
+                const files: ArchiveReceipt['files'] = [];
                 const signal = AbortSignal.timeout(60_000);
                 // Copy one file at a time: bounded memory and no dependence on expiring source URLs.
                 for (const { messageId, attachment } of attachments.values()) {
@@ -801,6 +939,7 @@ export class TicketService {
                         throw new Error(
                             'Discord did not return the archived attachment; ticket preserved.',
                         );
+                    files.push({ messageId: archived.id, attachmentId: copy.id });
                     manifest.push(
                         JSON.stringify({
                             sourceMessageId: messageId,
@@ -822,11 +961,16 @@ export class TicketService {
                         'Transcript and attachment manifest exceed the 8 MiB export budget; ticket preserved.',
                     );
                 const destination = await this.requireStaffArchive(channel);
-                await destination.send({
+                const post = await destination.send({
                     content: `📄 Transcript for ${channel.name}\nOwner: <@${ticket.userId}>\nAction by: ${actor.toString()}\nReason: ${reason}`,
                     allowedMentions: { parse: [] },
                     files: [this.transcriptFile(channel, transcript)],
                 });
+                const copy = post.attachments.first();
+                if (!copy)
+                    throw new Error('Discord did not return the transcript; ticket preserved.');
+                files.push({ messageId: post.id, attachmentId: copy.id });
+                return { archiveChannelId: destination.id, files };
             } catch (error) {
                 logger.error('Failed to send ticket transcript to log channel', {
                     channelId: channel.id,

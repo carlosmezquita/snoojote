@@ -298,6 +298,13 @@ For a legacy bot cutover, preserve its config, storage, transcripts, secrets and
   roles and the bot member can have explicit viewing grants. Administrator permissions still apply.
   Check the archive with `bun src/scripts/verifyArchive.ts` before changing access. Full transcripts
   stay in the archive. Closing or reopening preserves revoked requester access.
+  Migration `0019_ticket_archive_receipts.sql` stores a SHA-256 fingerprint and Discord
+  message and file IDs for each closed ticket. Deletion reuses the archive after checking
+  that the transcript and all evidence still exist and the ticket history is unchanged.
+  The bot ignores its own unedited close notice and expiring attachment signatures.
+  Changed history, a missing archive file, direct deletion or a legacy ticket without a
+  receipt requires a fresh export. Temporary archive read failures preserve the ticket.
+  Reopening clears the receipt. Closing again creates a new archive.
   Archives include embeds (opening form answers and the announced estimate), message/author IDs,
   and actual attachment files copied to archive messages. The transcript maps each original file
   to its archive message, so retrieval does not depend on an expired CDN link. Older

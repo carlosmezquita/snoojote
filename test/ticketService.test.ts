@@ -481,6 +481,19 @@ describe('complete ticket transcripts', () => {
 });
 
 describe('ticket lifecycle safety', () => {
+    function sourceMessage(id: string, content: string, bot = false) {
+        return {
+            id,
+            createdAt: new Date(),
+            editedAt: null as Date | null,
+            author: { id: bot ? 'bot' : 'reporter', tag: bot ? 'bot' : 'reporter', bot },
+            webhookId: null,
+            content,
+            attachments: new Collection<string, TicketAttachment>(),
+            embeds: [] as EmbedBuilder[],
+        };
+    }
+
     function overwrite(id: string, type: OverwriteType, view: boolean) {
         return {
             id,
@@ -502,6 +515,20 @@ describe('ticket lifecycle safety', () => {
         let publicArchive = false;
         let archiveGuildId = f.guild.id;
         let failFinalTranscript = false;
+        let lookupFails = false;
+        const history = new Collection<string, ReturnType<typeof sourceMessage>>();
+        const archiveCopies = new Map<
+            string,
+            {
+                id: string;
+                channelId: string;
+                guildId: string;
+                author: { id: string; bot: boolean };
+                webhookId: null;
+                url: string;
+                attachments: Collection<string, { id: string; name: string | null | undefined }>;
+            }
+        >();
         const archiveMessages: SentMessage[] = [];
         const ticketMessages: (SentMessage | string)[] = [];
         const edits: Record<string, boolean>[] = [];
@@ -514,7 +541,7 @@ describe('ticket lifecycle safety', () => {
             ['bot', overwrite('bot', OverwriteType.Member, true)],
         ]);
         let archiveType = ChannelType.GuildText;
-        let archiveId = 'archive-channel';
+        let archiveId = config.channels.transcripts;
         const channel = {
             id,
             fetch: async (force: boolean) => {
@@ -523,7 +550,13 @@ describe('ticket lifecycle safety', () => {
             },
             name: 'ticket',
             guild: { id: f.guild.id, name: 'guild' },
-            messages: { fetch: async () => new Collection() },
+            messages: {
+                fetch: async ({ before, limit }: { before?: string; limit: number }) => {
+                    const newestFirst = [...history].reverse();
+                    const start = before ? newestFirst.findIndex(([id]) => id === before) + 1 : 0;
+                    return new Collection(newestFirst.slice(start, start + limit));
+                },
+            },
             client: {
                 user: { id: 'bot' },
                 channels: {
@@ -548,17 +581,39 @@ describe('ticket lifecycle safety', () => {
                                       },
                                   },
                                   isTextBased: () => true,
+                                  messages: {
+                                      fetch: async (options: {
+                                          message: string;
+                                          force: boolean;
+                                          cache: boolean;
+                                      }) => {
+                                          expect(options.force).toBe(true);
+                                          expect(options.cache).toBe(false);
+                                          if (lookupFails) throw new Error('Archive lookup failed');
+                                          const post = archiveCopies.get(options.message);
+                                          if (!post)
+                                              throw Object.assign(new Error('Unknown message'), {
+                                                  code: 10008,
+                                              });
+                                          return post;
+                                      },
+                                  },
                                   send: async (message: SentMessage) => {
                                       if (failFinalTranscript && message.content.startsWith('📄'))
                                           throw new Error('Transcript send failed');
                                       archives++;
                                       archiveMessages.push(message);
                                       await new Promise(setImmediate);
-                                      return {
-                                          url: `https://discord.com/channels/${f.guild.id}/archive-channel/${archives}`,
+                                      const post = {
+                                          id: String(archives),
+                                          channelId: archiveId,
+                                          guildId: archiveGuildId,
+                                          author: { id: 'bot', bot: true },
+                                          webhookId: null,
+                                          url: `https://discord.com/channels/${f.guild.id}/${archiveId}/${archives}`,
                                           attachments: new Collection([
                                               [
-                                                  'copy',
+                                                  `copy-${archives}`,
                                                   {
                                                       id: `copy-${archives}`,
                                                       name: message.files?.[0].name,
@@ -566,6 +621,8 @@ describe('ticket lifecycle safety', () => {
                                               ],
                                           ]),
                                       };
+                                      archiveCopies.set(post.id, post);
+                                      return post;
                                   },
                               }
                             : null;
@@ -592,6 +649,13 @@ describe('ticket lifecycle safety', () => {
             },
             send: async (message: SentMessage | string) => {
                 ticketMessages.push(message);
+                const post = sourceMessage(
+                    'notice-' + ticketMessages.length,
+                    typeof message === 'string' ? message : message.content,
+                    true,
+                );
+                history.set(post.id, post);
+                return post;
             },
             delete: async () => {
                 if (deletionFails) throw new Error('Missing permissions');
@@ -604,6 +668,11 @@ describe('ticket lifecycle safety', () => {
             archives: () => archives,
             deletes: () => deletes,
             archiveMessages,
+            history,
+            archiveCopies,
+            failLookup: () => {
+                lookupFails = true;
+            },
             ticketMessages,
             edits,
             requester,
@@ -630,8 +699,8 @@ describe('ticket lifecycle safety', () => {
             failPermission: () => {
                 permissionFails = true;
             },
-            failDelete: () => {
-                deletionFails = true;
+            failDelete: (value = true) => {
+                deletionFails = value;
             },
         };
     }
@@ -652,6 +721,184 @@ describe('ticket lifecycle safety', () => {
                 ],
             ])) as never;
     }
+
+    test('unchanged deletion reuses the close archive across service instances and refreshed CDN URLs', async () => {
+        const f = lifecycleFixture();
+        const message = sourceMessage('report', 'Evidence');
+        message.embeds.push(new EmbedBuilder().setImage(screenshot.url + '?ex=old&hm=old'));
+        message.attachments.set(screenshot.id, screenshot);
+        f.history.set(message.id, message);
+        let downloads = 0;
+        const fetcher = async () => {
+            downloads++;
+            return new Response(screenshotBytes);
+        };
+        await f.service(fetcher).closeTicket(f.channel, f.user, 'Resolved');
+        expect(f.history.get('notice-1')?.content).toContain('Resolved');
+        message.embeds[0].setImage(screenshot.url + '?ex=new&hm=new');
+        message.attachments.set(screenshot.id, {
+            ...screenshot,
+            url: screenshot.url + '?ex=abc&is=123&hm=456',
+        });
+        await f.service(fetcher).deleteTicket(f.channel, { id: 'other-staff' } as User);
+        expect(downloads).toBe(1);
+        expect(f.archives()).toBe(2);
+        expect(f.deletes()).toBe(1);
+        expect(f.rows()[0].status).toBe('deleted');
+    });
+
+    test('a closure notice that moves the pagination boundary does not invalidate the archive', async () => {
+        const f = lifecycleFixture();
+        for (let i = 0; i < 199; i++) {
+            const id = String(i + 1);
+            f.history.set(id, sourceMessage(id, 'Report ' + id));
+        }
+        await f.service().closeTicket(f.channel, f.user);
+        expect(f.history.size).toBe(200);
+        await f.service().deleteTicket(f.channel, f.user);
+        expect(f.archives()).toBe(1);
+        expect(f.deletes()).toBe(1);
+    });
+
+    for (const change of [
+        'add',
+        'edit',
+        'remove',
+        'embed',
+        'attach',
+        'detach',
+        'replace',
+        'edit notice',
+        'imitate notice',
+    ]) {
+        test(`a post-close change produces a fresh transcript on deletion: ${change}`, async () => {
+            const f = lifecycleFixture();
+            const msg = sourceMessage('report', 'Initial');
+            f.history.set(msg.id, msg);
+            if (change === 'detach' || change === 'replace')
+                msg.attachments.set(screenshot.id, screenshot);
+            const service = f.service(async () => new Response(screenshotBytes));
+            await service.closeTicket(f.channel, f.user);
+            const notice = f.history.get('notice-1')!;
+            switch (change) {
+                case 'add':
+                    f.history.set('reply', sourceMessage('reply', 'Follow-up'));
+                    break;
+                case 'edit':
+                    msg.content = 'Updated';
+                    msg.editedAt = new Date();
+                    break;
+                case 'remove':
+                    f.history.delete(msg.id);
+                    break;
+                case 'embed':
+                    msg.embeds.push(new EmbedBuilder().setDescription('Correction'));
+                    break;
+                case 'attach':
+                    msg.attachments.set(screenshot.id, screenshot);
+                    break;
+                case 'detach':
+                    msg.attachments.clear();
+                    break;
+                case 'replace':
+                    msg.attachments.clear();
+                    msg.attachments.set('124', {
+                        ...screenshot,
+                        id: '124',
+                        url: screenshot.url.replace('/123/', '/124/'),
+                    });
+                    break;
+                case 'edit notice':
+                    notice.content = 'New notice';
+                    notice.editedAt = new Date();
+                    break;
+                case 'imitate notice':
+                    f.history.set('fake', sourceMessage('fake', notice.content));
+                    break;
+            }
+            await service.deleteTicket(f.channel, f.user);
+            const transcripts = f.archiveMessages.filter((m) => m.content.startsWith('📄'));
+            expect(transcripts).toHaveLength(2);
+            const final = (transcripts[1].files![0].attachment as Buffer).toString();
+            if (change === 'edit') expect(final).toContain('Updated');
+            if (change === 'add') expect(final).toContain('Follow-up');
+            if (change === 'remove') expect(final).not.toContain('Initial');
+            if (change === 'attach') expect(final).toContain('"sourceAttachmentId":"123"');
+            if (change === 'replace') expect(final).toContain('"sourceAttachmentId":"124"');
+            expect(f.deletes()).toBe(1);
+        });
+    }
+
+    test('reopening and closing again always creates a new baseline for deletion', async () => {
+        const f = lifecycleFixture();
+        await f.service().closeTicket(f.channel, f.user);
+        await f.service().reopenTicket(f.channel, f.user);
+        await f.service().closeTicket(f.channel, f.user);
+        expect(f.archives()).toBe(2);
+        await f.service().deleteTicket(f.channel, f.user);
+        expect(f.archives()).toBe(2);
+        expect(f.deletes()).toBe(1);
+    });
+
+    test('missing evidence or transcript is replaced before deleting an unchanged ticket', async () => {
+        for (const missing of ['evidence', 'transcript', 'file', 'wrong author']) {
+            const f = lifecycleFixture();
+            const msg = sourceMessage('report', 'Evidence');
+            msg.attachments.set(screenshot.id, screenshot);
+            f.history.set(msg.id, msg);
+            const service = f.service(async () => new Response(screenshotBytes));
+            await service.closeTicket(f.channel, f.user);
+            if (missing === 'file') f.archiveCopies.get('2')!.attachments.clear();
+            else if (missing === 'wrong author') f.archiveCopies.get('2')!.author.id = 'other-bot';
+            else f.archiveCopies.delete(missing === 'evidence' ? '1' : '2');
+            await service.deleteTicket(f.channel, f.user);
+            expect(f.archives()).toBe(4);
+            expect(f.deletes()).toBe(1);
+        }
+    });
+
+    test('an unverifiable or unsafe archive keeps the closed ticket intact', async () => {
+        for (const problem of ['offline', 'permissions', 'missing destination']) {
+            const f = lifecycleFixture();
+            await f.service().closeTicket(f.channel, f.user);
+            if (problem === 'offline') f.failLookup();
+            else if (problem === 'permissions') f.publicArchive();
+            else f.unavailable();
+            await expect(f.service().deleteTicket(f.channel, f.user)).rejects.toThrow();
+            expect(f.deletes()).toBe(0);
+            expect(f.archives()).toBe(1);
+            expect(f.rows()[0].status).toBe('closed');
+        }
+    });
+
+    test('unchanged deletion can retry after Discord fails without another transcript', async () => {
+        const f = lifecycleFixture();
+        await f.service().closeTicket(f.channel, f.user);
+        f.failDelete();
+        await expect(f.service().deleteTicket(f.channel, f.user)).rejects.toThrow(
+            'Missing permissions',
+        );
+        expect(f.rows()[0].status).toBe('closed');
+        f.failDelete(false);
+        await f.service().deleteTicket(f.channel, f.user);
+        expect(f.archives()).toBe(1);
+        expect(f.deletes()).toBe(1);
+    });
+
+    test('an updated archive survives a rejected deletion and is reused on retry', async () => {
+        const f = lifecycleFixture();
+        await f.service().closeTicket(f.channel, f.user);
+        f.history.set('reply', sourceMessage('reply', 'After closure'));
+        f.failDelete();
+        await expect(f.service().deleteTicket(f.channel, f.user)).rejects.toThrow(
+            'Missing permissions',
+        );
+        expect(f.archives()).toBe(2);
+        f.failDelete(false);
+        await f.service().deleteTicket(f.channel, f.user);
+        expect(f.archives()).toBe(2);
+        expect(f.deletes()).toBe(1);
+    });
 
     test('participant controls reject a role overwrite with the same ID', async () => {
         const f = lifecycleFixture();
@@ -903,6 +1150,7 @@ describe('ticket lifecycle safety', () => {
         expect(closed.rows()[0].waitOutcome).toBe('staff_closed');
         const deleted = lifecycleFixture();
         await deleted.service().deleteTicket(deleted.channel, deleted.user);
+        expect(deleted.archives()).toBe(1);
         expect(deleted.rows()[0].waitOutcome).toBe('deleted');
         expect(deleted.rows()[0].waitEndedAt).toEqual(deleted.rows()[0].deletedAt);
         expect(deleted.rows()[0].firstResponseAt).toBeNull();
@@ -923,7 +1171,10 @@ describe('ticket lifecycle safety', () => {
                 .run();
             const boundary = f.rows()[0].closedAt;
             if (reopen) await f.service().reopenTicket(f.channel, f.user);
-            else await f.service().deleteTicket(f.channel, f.user);
+            else {
+                await f.service().deleteTicket(f.channel, f.user);
+                expect(f.archives()).toBe(1);
+            }
             expect(f.rows()[0].waitOutcome).toBe('requester_closed');
             expect(f.rows()[0].waitEndedAt).toEqual(boundary);
         }

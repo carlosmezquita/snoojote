@@ -61,6 +61,19 @@ export const tickets = sqliteTable(
     }),
 );
 
+// Only closed tickets need a receipt. Do not copy ticket content or signed URLs into SQLite.
+export const ticketArchiveReceipts = sqliteTable('ticket_archive_receipts', {
+    ticketId: integer('ticket_id')
+        .primaryKey()
+        .references(() => tickets.id, { onDelete: 'cascade' }),
+    fingerprint: text('fingerprint').notNull(),
+    noticeId: text('notice_id'),
+    archiveChannelId: text('archive_channel_id').notNull(),
+    files: text('files', { mode: 'json' })
+        .$type<{ messageId: string; attachmentId: string }[]>()
+        .notNull(),
+});
+
 export const ticketStaffActivity = sqliteTable(
     'ticket_staff_activity',
     {
