@@ -36,7 +36,8 @@
         "minReactions": 3
     },
     "tickets": {
-        "maxOpenPerUser": 3
+        "maxOpenPerUser": 3,
+        "maxCreationsPerHour": 5
     },
     "streaks": {
         "channelIds": ["CHANNEL_STREAKS_ID_HERE", "CHANNEL_MAIN_ID_HERE"],
@@ -45,6 +46,7 @@
     "ai": {
         "model": "qwen/qwen3.6-27b",
         "maxTokens": 500,
+        "dailyRequests": 100,
         "temperature": 0.7,
         "systemPrompt": "Eres Snoojote, un asistente útil en un servidor de Discord. Responde primero en español castellano salvo que el usuario pida otro idioma."
     },

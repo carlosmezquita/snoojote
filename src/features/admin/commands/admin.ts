@@ -87,7 +87,7 @@ export const execute = async (interaction: ChatInputCommandInteraction, client: 
                 content: `✅ Se ha publicado la Palabra del Día: **${word}**`,
             });
         } catch (error) {
-            client.logger.error(`Admin Force Word Error: ${error}`);
+            client.logger.error('Admin force word failed', { error });
             await interaction.editReply({
                 content: `❌ Error al publicar la Palabra del Día. Revisa los logs.`,
             });
@@ -129,7 +129,7 @@ async function handleAdminPay(interaction: ChatInputCommandInteraction, client: 
             content: `✅ Se han añadido **${amount}** ₧ a ${target.toString()}. Saldo actual: **${balance}** ₧.`,
         });
     } catch (error) {
-        client.logger.error(`Admin Pay Error: ${error}`);
+        client.logger.error('Admin pay failed', { error });
         await interaction.editReply({
             content: '❌ Error al procesar el pago.',
         });
@@ -159,7 +159,7 @@ async function handleAdminCharge(interaction: ChatInputCommandInteraction, clien
             content: `✅ Se han quitado **${amount}** ₧ a ${target.toString()}. Saldo actual: **${balance}** ₧.`,
         });
     } catch (error) {
-        client.logger.error(`Admin Charge Error: ${error}`);
+        client.logger.error('Admin charge failed', { error });
         await interaction.editReply({
             content: '❌ Error al procesar el cargo.',
         });

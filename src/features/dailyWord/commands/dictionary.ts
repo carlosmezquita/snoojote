@@ -57,7 +57,7 @@ export const execute = async (interaction: ChatInputCommandInteraction, client: 
 
         await interaction.editReply({ embeds: [embed] });
     } catch (error) {
-        client.logger.error(`Error executing /diccionario: ${error}`);
+        client.logger.error('Error executing /diccionario', { error });
         // Try to reply if not already replied/deferred, or edit if deferred
         try {
             if (interaction.deferred || interaction.replied) {

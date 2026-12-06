@@ -13,7 +13,7 @@ import {
     type User,
 } from 'discord.js';
 import { eq } from 'drizzle-orm';
-import db from '../src/database/db.js';
+import db, { sqlite } from '../src/database/db.js';
 import { tickets } from '../src/database/schema.js';
 import { config } from '../src/config.js';
 import { TicketService } from '../src/features/tickets/services/ticketService.js';
@@ -138,6 +138,31 @@ function fixture() {
 }
 
 describe('ticket creation reservations and rollback', () => {
+    test('a rolled-back creation still consumes the rolling budget across service instances', async () => {
+        const f = fixture();
+        const before = config.tickets.maxCreationsPerHour;
+        const resource = 'ticket-attempt:' + f.guild.id + ':' + f.user.id;
+        try {
+            config.tickets.maxCreationsPerHour = 1;
+            f.loseResponse();
+            await expect(f.service().createTicket(f.user, f.guild, f.option, [])).rejects.toThrow();
+            expect(f.rows()).toHaveLength(0);
+            await expect(f.service().createTicket(f.user, f.guild, f.option, [])).rejects.toThrow(
+                'por hora',
+            );
+            expect(f.channels).toHaveLength(1);
+            sqlite.run('UPDATE gateway_work SET started=? WHERE resource=?', [
+                Date.now() - 3600001,
+                resource,
+            ]);
+            await expect(f.service().createTicket(f.user, f.guild, f.option, [])).rejects.toThrow(
+                'Create response lost',
+            );
+            expect(f.channels).toHaveLength(2);
+        } finally {
+            config.tickets.maxCreationsPerHour = before;
+        }
+    });
     test('sends screenshots in a separate private message after the opening embed', async () => {
         const f = fixture();
         const channel = await f
@@ -628,6 +653,16 @@ describe('ticket lifecycle safety', () => {
             ])) as never;
     }
 
+    test('participant controls reject a role overwrite with the same ID', async () => {
+        const f = lifecycleFixture();
+        f.requester.set(f.user.id, overwrite(f.user.id, OverwriteType.Role, true));
+        const service = f.service();
+        await expect(service.addUser(f.channel, f.user, f.user)).rejects.toThrow('role overwrite');
+        await expect(service.removeUser(f.channel, f.user, f.user)).rejects.toThrow(
+            'role overwrite',
+        );
+        expect(f.edits).toEqual([]);
+    });
     test('closing, reopening and deleting never restore a removed requester or share the archive', async () => {
         const f = lifecycleFixture();
         const service = f.service(async () => new Response(screenshotBytes));

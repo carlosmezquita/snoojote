@@ -19,53 +19,52 @@ export const execute = async (member: GuildMember, client: DiscordBot) => {
 };
 
 export const observeJoin = async (member: GuildMember, client: DiscordBot) =>
-    serveOnce('join:' + membershipKey(member), async () => {
-        const guild = member.guild;
-        // Invite attribution is optional; a missing ManageGuild permission must not bypass verification.
-        let usedInvite: { code: string } | undefined;
-        try {
-            const newInvites = await guild.invites.fetch();
-            sqlite
-                .transaction(() => {
-                    const cachedInvites = inviteCache.get(guild.id);
-                    const changed = cachedInvites
-                        ? newInvites.filter(
-                              (inv) => (inv.uses ?? 0) > (cachedInvites.get(inv.code) ?? 0),
-                          )
-                        : null;
-                    const candidate = changed?.size === 1 ? changed.first() : undefined;
-                    if (
-                        candidate &&
-                        cachedInvites?.has(candidate.code) &&
-                        candidate.uses === cachedInvites.get(candidate.code)! + 1
-                    )
-                        usedInvite = candidate;
-                    inviteCache.set(
-                        guild.id,
-                        new Collection(
-                            newInvites.map((inv) => [
-                                inv.code,
-                                Math.max(cachedInvites?.get(inv.code) ?? 0, inv.uses ?? 0),
-                            ]),
-                        ),
-                    );
-                })
-                .immediate();
-        } catch (error) {
-            client.logger.warn('Invite attribution unavailable', { guildId: guild.id, error });
-        }
+    serveOnce(
+        'join:' + membershipKey(member),
+        async () => {
+            const guild = member.guild;
+            // Invite attribution is optional; a missing ManageGuild permission must not bypass verification.
+            let inviteAttributed = false;
+            try {
+                const newInvites = await guild.invites.fetch();
+                sqlite
+                    .transaction(() => {
+                        const cachedInvites = inviteCache.get(guild.id);
+                        const changed = cachedInvites
+                            ? newInvites.filter(
+                                  (inv) => (inv.uses ?? 0) > (cachedInvites.get(inv.code) ?? 0),
+                              )
+                            : null;
+                        const candidate = changed?.size === 1 ? changed.first() : undefined;
+                        if (
+                            candidate &&
+                            cachedInvites?.has(candidate.code) &&
+                            candidate.uses === cachedInvites.get(candidate.code)! + 1
+                        )
+                            inviteAttributed = true;
+                        inviteCache.set(
+                            guild.id,
+                            new Collection(
+                                newInvites.map((inv) => [
+                                    inv.code,
+                                    Math.max(cachedInvites?.get(inv.code) ?? 0, inv.uses ?? 0),
+                                ]),
+                            ),
+                        );
+                    })
+                    .immediate();
+            } catch (error) {
+                client.logger.warn('Invite attribution unavailable', { guildId: guild.id, error });
+            }
 
-        client.logger.info('Guild member joined', {
-            userId: member.id,
-            userTag: member.user.tag,
-            guildId: guild.id,
-            guildName: guild.name,
-            inviteCode: usedInvite?.code ?? 'unknown',
-        });
+            client.logger.info('Guild member joined', { inviteAttributed });
 
-        const accountAgeMs = (member.joinedTimestamp ?? Date.now()) - member.user.createdTimestamp;
-        if (accountAgeMs > youngAccountMs) {
-            client.emit('guildMemberVerified', member);
-            return;
-        }
-    });
+            const accountAgeMs =
+                (member.joinedTimestamp ?? Date.now()) - member.user.createdTimestamp;
+            if (accountAgeMs > youngAccountMs) {
+                client.emit('guildMemberVerified', member);
+                return;
+            }
+        },
+        { occurredAt: member.joinedTimestamp },
+    );

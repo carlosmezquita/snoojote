@@ -1,5 +1,6 @@
 import {
     Events,
+    PermissionFlagsBits,
     Routes,
     type APIMessage,
     type Message,
@@ -37,20 +38,60 @@ export function queueMessage(source: Message | PartialMessage) {
     );
 }
 export function listenForReactions(client: Client) {
+    listenForPrivacyChanges(client);
     client.on(Events.MessageReactionAdd, queueReaction);
     client.on(Events.MessageReactionRemove, queueReaction);
     client.on(Events.MessageReactionRemoveAll, queueMessage);
     client.on(Events.MessageReactionRemoveEmoji, queueRemovedEmoji);
 }
+function listenForPrivacyChanges(client: Client) {
+    // Threads inherit parent visibility. Audit all projections when a guild
+    // channel changes, including archived threads outside the channel cache.
+    client.on(Events.ChannelUpdate, (before, after) => {
+        if (!('guildId' in after) || after.guildId !== config.guildId || !('guildId' in before))
+            return;
+        // Unrelated per-member edits (for example closing a ticket) must
+        // not trigger a full history scan.
+        const previous = before.permissionOverwrites.cache.get(before.guildId);
+        const current = after.permissionOverwrites.cache.get(after.guildId);
+        const view = PermissionFlagsBits.ViewChannel;
+        if (
+            before.parentId !== after.parentId ||
+            ('nsfw' in before && 'nsfw' in after && before.nsfw !== after.nsfw) ||
+            previous?.allow.has(view, false) !== current?.allow.has(view, false) ||
+            previous?.deny.has(view, false) !== current?.deny.has(view, false)
+        )
+            queueMappedMessages(true);
+    });
+    client.on(Events.ThreadUpdate, (before, thread) => {
+        if (
+            thread.guildId === config.guildId &&
+            (before.type !== thread.type || before.parentId !== thread.parentId)
+        )
+            queueMappedMessages(true);
+    });
+    client.on(Events.GuildRoleUpdate, (before, role) => {
+        if (
+            role.guild.id === config.guildId &&
+            role.id === role.guild.id &&
+            before.permissions.bitfield !== role.permissions.bitfield
+        )
+            queueMappedMessages(true);
+    });
+}
 export function queueRemovedEmoji(reaction: MessageReaction | PartialMessageReaction) {
     if (config.starboard.emojis.includes(reaction.emoji.name ?? '')) queueMessage(reaction.message);
 }
-export function queueMappedMessages() {
+export function queueMappedMessages(invalidate = false) {
     sqlite.run(
-        'INSERT INTO starboard_refresh(message_id,channel_id,revision,due) SELECT original_message_id,original_channel_id,1,0 FROM starboard_messages WHERE true ON CONFLICT(message_id) DO NOTHING',
+        `INSERT INTO starboard_refresh(message_id,channel_id,revision,due)
+         SELECT original_message_id,original_channel_id,1,0 FROM starboard_messages WHERE true
+         ON CONFLICT(message_id) DO UPDATE SET revision=revision+1,due=0 WHERE ?`,
+        [Number(invalidate)],
     );
 }
 export function startStarboardRefresh(client: Client) {
+    listenForPrivacyChanges(client);
     queueMappedMessages();
     let busy = false;
     const tick = async () => {
@@ -77,7 +118,7 @@ export async function flushStarboard(client: Client) {
     for (const row of rows) {
         let readingSource = true;
         try {
-            const channel = await client.channels.fetch(row.channel_id);
+            const channel = await client.channels.fetch(row.channel_id, { force: true });
             if (
                 channel &&
                 'guildId' in channel &&
@@ -102,13 +143,25 @@ export async function flushStarboard(client: Client) {
                         : undefined;
                 readingSource = false;
                 await StarboardService.handleReactionUpdate(msg, counts);
+            } else {
+                readingSource = false;
+                await StarboardService.retract(client, row.message_id, row.channel_id);
             }
         } catch (error) {
+            let retryError = error;
             const missing =
                 error &&
                 typeof error === 'object' &&
                 'code' in error &&
-                [10003, 10008].includes(Number(error.code));
+                [10003, 10008, 50001, 50013].includes(Number(error.code));
+            if (readingSource && missing) {
+                try {
+                    await StarboardService.retract(client, row.message_id, row.channel_id);
+                } catch (failure) {
+                    readingSource = false;
+                    retryError = failure;
+                }
+            }
             if (!readingSource || !missing) {
                 sqlite.run('UPDATE starboard_refresh SET due=? WHERE message_id=? AND revision=?', [
                     Date.now() + 60_000,
@@ -117,7 +170,7 @@ export async function flushStarboard(client: Client) {
                 ]);
                 logger.warn('Starboard refresh will retry', {
                     messageId: row.message_id,
-                    error,
+                    error: retryError,
                 });
                 continue;
             }

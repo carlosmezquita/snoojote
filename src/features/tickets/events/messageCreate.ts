@@ -39,7 +39,7 @@ export default {
                 );
             }
         } catch (error) {
-            client.logger.error(`Error in messageCreate ticket handler: ${error}`);
+            client.logger.error('Error in messageCreate ticket handler', { error });
         }
     },
 };

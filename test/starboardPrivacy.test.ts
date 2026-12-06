@@ -5,17 +5,26 @@ import db, { sqlite } from '../src/database/db.js';
 import { starboardMessages } from '../src/database/schema.js';
 import { config } from '../src/config.js';
 import { StarboardService } from '../src/features/starboard/services/StarboardService.js';
+import {
+    flushStarboard,
+    listenForReactions,
+} from '../src/features/starboard/services/starboardRefresh.js';
+import { EventEmitter } from 'node:events';
+import { Events } from 'discord.js';
 
 const ids: string[] = [];
 afterEach(() => {
-    for (const id of ids.splice(0))
+    for (const id of ids.splice(0)) {
+        sqlite.run('DELETE FROM starboard_refresh WHERE message_id=?', [id]);
         db.delete(starboardMessages).where(eq(starboardMessages.originalMessageId, id)).run();
+    }
 });
 function fixture(isPublic: boolean) {
     const id = `${Date.now()}${Math.floor(Math.random() * 1_000_000)}`;
     ids.push(id);
     let posts = 0;
     let edits = 0;
+    let deletes = 0;
     const channel = {
         guildId: 'guild',
         nsfw: false,
@@ -28,7 +37,9 @@ function fixture(isPublic: boolean) {
                 edit: async () => {
                     edits++;
                 },
-                delete: async () => {},
+                delete: async () => {
+                    deletes++;
+                },
             }),
         },
     };
@@ -68,9 +79,85 @@ function fixture(isPublic: boolean) {
         },
         attachments: new Collection(),
     };
-    return { message, posts: () => posts, edits: () => edits };
+    return { message, posts: () => posts, edits: () => edits, deletes: () => deletes };
 }
 describe('starboard privacy and concurrency', () => {
+    test('an existing post is retracted when the source becomes private or age-restricted', async () => {
+        for (const change of ['private', 'nsfw', 'private-thread']) {
+            const f = fixture(true);
+            await StarboardService.handleReactionUpdate(f.message as never);
+            if (change === 'private')
+                f.message.channel.permissionsFor = () => new PermissionsBitField();
+            else if (change === 'nsfw') f.message.channel.nsfw = true;
+            else f.message.channel.type = ChannelType.PrivateThread;
+            await StarboardService.handleReactionUpdate(f.message as never);
+            await StarboardService.handleReactionUpdate(f.message as never);
+            expect([f.posts(), f.edits(), f.deletes()]).toEqual([1, 0, 1]);
+            expect(
+                sqlite
+                    .query('SELECT 1 FROM starboard_messages WHERE original_message_id=?')
+                    .get(f.message.id),
+            ).toBeNull();
+        }
+    });
+    test('a permission update without new reactions retracts an unreadable source and retries failed deletes', async () => {
+        const f = fixture(true);
+        await StarboardService.handleReactionUpdate(f.message as never);
+        let attempts = 0;
+        const destination = {
+            guildId: config.guildId,
+            type: ChannelType.GuildText,
+            messages: {
+                fetch: async (id: string) => {
+                    expect(id).toBe('starboard-post');
+                    return {
+                        delete: async () => {
+                            if (++attempts === 1) throw new Error('offline');
+                        },
+                    };
+                },
+            },
+        };
+        const client = Object.assign(new EventEmitter(), {
+            channels: {
+                fetch: async (id: string) => {
+                    if (id === config.channels.starboard) return destination;
+                    throw Object.assign(new Error('Missing access'), { code: 50001 });
+                },
+            },
+        });
+        listenForReactions(client as never);
+        const oldChannel = {
+            guildId: config.guildId,
+            permissionOverwrites: { cache: new Collection() },
+        };
+        const changed = {
+            ...oldChannel,
+            permissionOverwrites: {
+                cache: new Collection([
+                    [
+                        config.guildId,
+                        {
+                            allow: new PermissionsBitField(),
+                            deny: new PermissionsBitField(PermissionFlagsBits.ViewChannel),
+                        },
+                    ],
+                ]),
+            },
+        };
+        client.emit(Events.ChannelUpdate, oldChannel, changed);
+        const mapping = () =>
+            sqlite
+                .query('SELECT 1 FROM starboard_messages WHERE original_message_id=?')
+                .get(f.message.id);
+        await flushStarboard(client as never);
+        expect(attempts).toBe(1);
+        expect(mapping()).not.toBeNull();
+        client.emit(Events.ChannelUpdate, oldChannel, changed);
+        await flushStarboard(client as never);
+        expect(attempts).toBe(2);
+        expect(mapping()).toBeNull();
+    });
     test('private threads cannot be promoted even with public parent permissions', async () => {
         const f = fixture(true);
         f.message.channel.type = ChannelType.PrivateThread;

@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'crypto';
-import { Collection, PermissionsBitField } from 'discord.js';
+import {
+    ChannelType,
+    Collection,
+    OverwriteType,
+    PermissionFlagsBits,
+    PermissionsBitField,
+} from 'discord.js';
+import { archiveProblem } from '../src/features/tickets/utils/archivePolicy.js';
+import { config } from '../src/config.js';
 import { eq } from 'drizzle-orm';
 import db, { sqlite } from '../src/database/db.js';
 import { tickets, ticketStaffActivity } from '../src/database/schema.js';
@@ -31,6 +39,18 @@ function ticket() {
     return row;
 }
 describe('ticket authorization and response recording', () => {
+    test('a member using a staff role ID and a role using the bot ID cannot view the archive', () => {
+        const view = String(PermissionFlagsBits.ViewChannel);
+        const everyone = { id: 'guild', type: OverwriteType.Role, deny: view, allow: '0' };
+        const check = (type: OverwriteType, id: string) =>
+            archiveProblem(ChannelType.GuildText, 'guild', 'guild', 'bot', false, [
+                everyone,
+                { type, id, allow: view, deny: '0' },
+            ]);
+        expect(check(OverwriteType.Member, config.roles.mod)).toBe('individual-viewer');
+        expect(check(OverwriteType.Role, 'bot')).toBe('non-staff-role');
+        expect(check(OverwriteType.Member, 'bot')).toBeNull();
+    });
     test('uses an isolated in-memory database', () => {
         const databases = sqlite
             .query<{ name: string; file: string }, []>('PRAGMA database_list')

@@ -77,7 +77,7 @@ export const prepareDailyWord = async (
         const result = await dailyWordService.prepareDailyWord();
         client.logger.info(`Daily Word ${mode} completed with status: ${result.status}`);
     } catch (error) {
-        client.logger.error(`Daily Word ${mode} Error: ${error}`);
+        client.logger.error(`Daily Word ${mode} failed`, { error });
     }
 };
 
@@ -113,10 +113,10 @@ export const postPreparedDailyWord = async (
             enforceNonce: true,
         });
         await dailyWordService.markDailyWordPosted(now);
-        client.logger.info(`Posted prepared Word of the Day: ${prepared.word}`);
+        client.logger.info('Posted prepared Word of the Day');
         return prepared.word;
     } catch (error) {
-        client.logger.error(`Daily Word ${mode} Error: ${error}`);
+        client.logger.error(`Daily Word ${mode} failed`, { error });
         return null;
     } finally {
         posting = false;
@@ -150,6 +150,6 @@ export const postDailyWord = async (client: DiscordBot, channelOverride?: TextCh
     const embed = createRaeEmbed(word, definitionData, { isDailyWord: true });
 
     await channel.send({ embeds: [embed] });
-    client.logger.info(`Posted Word of the Day: ${word}`);
+    client.logger.info('Posted Word of the Day');
     return word;
 };

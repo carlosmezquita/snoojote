@@ -22,6 +22,14 @@ function message(id: string, replies: unknown[]) {
 const client = { user: { id: 'bot' } };
 
 describe('AI resource and output guards', () => {
+    test('reveals masked link destinations without adding a reply label', async () => {
+        const handler = createAiHandler(() => ({
+            getResponse: async () => new AIMessageChunk('[discord.com](https://example.org)'),
+        }));
+        const replies: unknown[] = [];
+        await handler.execute(message('masked', replies) as never, client as never);
+        expect(replies[0]).toMatchObject({ content: '[discord.com] (https://example.org)' });
+    });
     test('bounds global concurrency and does not amplify a busy burst into reply spam', async () => {
         let calls = 0;
         let release!: () => void;

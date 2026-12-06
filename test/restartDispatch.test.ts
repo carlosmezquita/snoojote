@@ -3,7 +3,7 @@ import { observeJoin } from '../src/features/moderation/events/memberJoinTrap.js
 import inviteCache from '../src/features/moderation/services/InviteCacheService.js';
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { sqlite } from '../src/database/db.js';
-import { serveOnce, isWorking } from '../src/core/restartDispatch.js';
+import { serveOnce, isWorking, pruneReceipts } from '../src/core/restartDispatch.js';
 import { confirmPurchase } from '../src/features/economy/commands/buy.js';
 import shop from '../src/features/economy/services/shopService.js';
 import {
@@ -25,6 +25,52 @@ import { VerificationStateService } from '../src/features/moderation/services/Ve
 
 afterEach(() => {
     sqlite.run('DELETE FROM gateway_drain');
+});
+test('daily AI admission is shared across listeners and resets on a UTC day boundary', async () => {
+    const calls: string[] = [];
+    const request = (id: string, who: 'primary' | 'standby') =>
+        serveOnce('test:budget:' + id, () => calls.push(id), {
+            resource: 'ai:budget:' + id,
+            followup: true,
+            who,
+            ai: { capacity: 5, cooldownMs: 1000, dailyRequests: 2 },
+        });
+    try {
+        await Promise.all([
+            request('one', 'primary'),
+            request('two', 'standby'),
+            request('three', 'primary'),
+        ]);
+        expect(calls).toEqual(['one', 'two']);
+        sqlite.run("UPDATE gateway_work SET started=? WHERE resource LIKE 'ai:budget:%'", [
+            Date.now() - 86400000,
+        ]);
+        await request('four', 'standby');
+        expect(calls).toEqual(['one', 'two', 'four']);
+    } finally {
+        sqlite.run("DELETE FROM gateway_work WHERE key LIKE 'test:budget:%'");
+    }
+});
+test('pruning a finished gateway receipt cannot admit a replay or delete unfinished work', async () => {
+    const now = Date.now(),
+        old = now - 8 * 86400000;
+    sqlite.run(
+        "INSERT INTO gateway_work(key,owner,started,finished) VALUES('test:expired','primary',?,1),('test:open','standby',?,0)",
+        [old, old],
+    );
+    try {
+        pruneReceipts(now);
+        const calls: string[] = [];
+        await serveOnce('test:expired', () => calls.push('replay'), { occurredAt: old });
+        expect(calls).toEqual([]);
+        expect(
+            sqlite
+                .query("SELECT key FROM gateway_work WHERE key IN ('test:open','test:expired')")
+                .all(),
+        ).toEqual([{ key: 'test:open' }]);
+    } finally {
+        sqlite.run("DELETE FROM gateway_work WHERE key IN ('test:open','test:expired')");
+    }
 });
 test('cutover drains accepted work, routes the next event to standby and suppresses replays', async () => {
     let finish!: () => void;
@@ -187,7 +233,7 @@ test('cutover with Gateway delivery skew still runs the interaction once', async
 });
 
 test('join observation survives receiver rotation and ambiguous invite changes stay unknown', async () => {
-    const info: string[] = [];
+    const info: unknown[] = [];
     let welcomes = 0;
     let counts = [2, 1];
     const guild = {
@@ -199,7 +245,7 @@ test('join observation survives receiver rotation and ambiguous invite changes s
     };
     const client = {
         logger: {
-            info: (_: string, data: { inviteCode: string }) => info.push(data.inviteCode),
+            info: (_: string, data: unknown) => info.push(data),
             warn: () => {},
         },
         emit: () => {
@@ -215,11 +261,11 @@ test('join observation survives receiver rotation and ambiguous invite changes s
             ['b', 1],
         ]),
     );
-    const first = member(100 * 86400000);
+    const first = member(Date.now() - 86400000);
     await Promise.all([observeJoin(first, client as never), observeJoin(first, client as never)]);
     counts = [3, 2];
-    await observeJoin(member(101 * 86400000), client as never);
-    expect(info).toEqual(['a', 'unknown']);
+    await observeJoin(member(Date.now()), client as never);
+    expect(info).toEqual([{ inviteAttributed: true }, { inviteAttributed: false }]);
     expect(welcomes).toBe(2);
     expect(inviteCache.get(guild.id)?.get('b')).toBe(2);
 });

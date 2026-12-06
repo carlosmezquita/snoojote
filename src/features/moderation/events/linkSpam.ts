@@ -13,14 +13,14 @@ export { getLinkRateLimitDecision } from '../services/linkSpamJournal.js';
 
 export const name = Events.MessageCreate;
 export const once = false;
-export function eligible(message: Message) {
+export function eligible(message: Message, member = message.member) {
     if (
         !message.guild ||
-        !message.member ||
+        !member ||
         message.author.bot ||
-        message.member.permissions.has(PermissionsBitField.Flags.Administrator) ||
-        message.member.permissions.has(PermissionsBitField.Flags.ManageMessages) ||
-        config.roles.linkWhitelist.some((id) => message.member!.roles.cache.has(id))
+        member.permissions.has(PermissionsBitField.Flags.Administrator) ||
+        member.permissions.has(PermissionsBitField.Flags.ManageMessages) ||
+        config.roles.linkWhitelist.some((id) => member.roles.cache.has(id))
     )
         return false;
     const links = extractLinks(message.content);
@@ -108,14 +108,20 @@ export function actionsFor(
     };
 }
 
-export async function execute(message: Message, client: Client, delayMs = 0) {
-    if (!eligible(message)) return;
+export async function execute(
+    message: Message,
+    client: Client,
+    delayMs = 0,
+    observedAt = message.createdTimestamp,
+    member = message.member,
+) {
+    if (!eligible(message, member)) return;
     const event = {
         guildId: message.guildId!,
         channelId: message.channelId,
         userId: message.author.id,
         messageId: message.id,
-        observedAt: message.createdTimestamp,
+        observedAt,
     };
     const count = recordLink(event);
     if (delayMs && count && count > 1) await new Promise((resolve) => setTimeout(resolve, delayMs));

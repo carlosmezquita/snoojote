@@ -91,6 +91,7 @@ export default async (client: DiscordBot) => {
             },
             {
                 resource,
+                occurredAt: interaction.createdTimestamp,
                 busy: () =>
                     interaction.reply({
                         content: 'Hay una operación en curso. Inténtalo de nuevo en unos segundos.',

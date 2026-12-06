@@ -27,10 +27,21 @@ export interface SpamActions {
 }
 
 export function createLinkJournal(sqlite: Database) {
+    // Prune each state independently so a backlog of successful decisions cannot
+    // starve expired failures. The same cutoff is enforced on input and recovery.
+    function pruneLinks(now = Date.now()) {
+        const prune = sqlite.query(
+            'DELETE FROM link_spam_events WHERE message_id IN (SELECT message_id FROM link_spam_events WHERE done=? AND observed_at<? ORDER BY observed_at LIMIT 500)',
+        );
+        const remove = (state: number) => prune.run(state, now - retentionMs).changes;
+        return { finished: remove(1), review: remove(2), pending: remove(0) };
+    }
+
     // Both Gateway sessions may receive the dispatch. BEGIN IMMEDIATE serializes the
     // message-ID check with the window update across independent SQLite connections.
     function recordLink(input: LinkEvent, now = Date.now()) {
-        if (input.observedAt < now - retentionMs) return null;
+        if (!Number.isSafeInteger(input.observedAt) || input.observedAt < now - retentionMs)
+            return null;
         return sqlite
             .transaction(() => {
                 const existing = sqlite
@@ -44,7 +55,8 @@ export function createLinkJournal(sqlite: Database) {
                         'SELECT window_start,count FROM link_spam_events WHERE guild_id=? AND user_id=? ORDER BY window_start DESC,count DESC LIMIT 1',
                     )
                     .get(input.guildId, input.userId);
-                const same = prior && input.observedAt - prior.window_start <= 60_000;
+                // Delayed dispatches must not charge an unrelated, later window.
+                const same = prior && Math.abs(input.observedAt - prior.window_start) <= 60_000;
                 const count = same ? prior.count + 1 : 1;
                 const policy = getLinkRateLimitDecision(count);
                 const required = policy.shouldDelete
@@ -152,6 +164,6 @@ export function createLinkJournal(sqlite: Database) {
         );
     }
 
-    return { recordLink, enforceLink };
+    return { recordLink, enforceLink, pruneLinks };
 }
-export const { recordLink, enforceLink } = createLinkJournal(applicationDb);
+export const { recordLink, enforceLink, pruneLinks } = createLinkJournal(applicationDb);

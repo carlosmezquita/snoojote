@@ -43,18 +43,24 @@ jobs:
                   set -euo pipefail
                   umask 077
                   install -m 700 -d ~/.ssh
-                  trap 'rm -f ~/.ssh/security_key' EXIT
+                  trace=$(mktemp)
+                  trap 'rm -f ~/.ssh/security_key "$trace"' EXIT
                   test -n "$SSH_KEY" && test -n "$KNOWN_HOSTS" && test -n "$VPS_HOST"
                   printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/security_key
                   printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
                   status=0
-                  output=$(ssh -i ~/.ssh/security_key -o IdentitiesOnly=yes \
+                  output=$(ssh -v -E "$trace" -i ~/.ssh/security_key -o IdentitiesOnly=yes \
                     -o BatchMode=yes -o StrictHostKeyChecking=yes \
                     -o ConnectTimeout=15 -o ServerAliveInterval=15 \
                     -o ServerAliveCountMax=4 "snoojote-monitor@$VPS_HOST" security-check 2>&1) || status=$?
                   # Never publish raw SSH diagnostics. Partial checks must always alert.
                   if [[ $status == 0 ]]; then
                     grep -Fxq 'VPS security checks passed. No services or settings were changed.' <<< "$output" || exit 1
+                    # Report only the negotiated protocol name. The trace stays private.
+                    kex=$(awk '/^debug1: kex: algorithm: / {print $4;exit}' "$trace")
+                    if [[ "$kex" =~ ^[a-zA-Z0-9@._+-]+$ ]] && ssh -Q kex | grep -Fxq "$kex"; then
+                      echo "Monitoring SSH key exchange $kex"
+                    fi
                   elif [[ $status == 1 ]] && grep -Eq '^[0-9]+ finding\(s\) need attention\. No services or settings were changed\.$' <<< "$output"; then
                     {
                       echo 'findings<<SECURITY_FINDINGS'

@@ -28,8 +28,8 @@ async function shutdown(code: number) {
             logger.once('finish', resolve);
             logger.end();
         });
-    } catch (error) {
-        console.error('Shutdown failed', error instanceof Error ? error.name : 'unknown');
+    } catch {
+        console.error('Shutdown failed');
     } finally {
         process.exit(code);
     }
@@ -57,7 +57,7 @@ void (async () => {
         }
         assertBotConfigReady();
         await client.start(process.env.TOKEN);
-        logger.info('Bot logged in', { user: client.user?.tag });
+        logger.info('Bot logged in');
     } catch (error) {
         logger.error('Failed to start bot', { error });
         await shutdown(1);

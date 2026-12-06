@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
     createLinkJournal,
+    retentionMs,
     type SpamActions,
 } from '../src/features/moderation/services/linkSpamJournal.js';
 
@@ -74,6 +75,50 @@ test('two connections hand off a burst; overlapping deliveries spend one count a
         expect(calls.filter((x) => x === 'remove')).toHaveLength(4);
         expect(calls.filter((x) => x === 'dm')).toHaveLength(3);
         expect(next.recordLink(event('new', now + 60002))).toBe(1);
+    } finally {
+        fixture.close();
+    }
+});
+
+test('expiry bounds finished, pending and ambiguous decisions without admitting old replays', () => {
+    const fixture = setup();
+    try {
+        const journal = createLinkJournal(fixture.first);
+        const now = Date.now();
+        const boundary = now - retentionMs;
+        for (const time of [boundary - 1, boundary]) {
+            for (const state of [0, 1, 2]) {
+                const id = time + ':' + state;
+                journal.recordLink(event(id, time), time);
+                fixture.first.run('UPDATE link_spam_events SET done=? WHERE message_id=?', [
+                    state,
+                    id,
+                ]);
+            }
+        }
+        expect(journal.pruneLinks(now)).toEqual({ finished: 1, pending: 1, review: 1 });
+        for (const state of [0, 1, 2]) {
+            expect(
+                journal.recordLink(event(boundary - 1 + ':' + state, boundary - 1), now),
+            ).toBeNull();
+        }
+        expect(fixture.first.query('SELECT COUNT(*) AS n FROM link_spam_events').get()).toEqual({
+            n: 3,
+        });
+        expect(journal.pruneLinks(now)).toEqual({ finished: 0, pending: 0, review: 0 });
+    } finally {
+        fixture.close();
+    }
+});
+
+test('a delayed dispatch outside the current window cannot trigger a new sanction', () => {
+    const fixture = setup();
+    try {
+        const journal = createLinkJournal(fixture.first);
+        const now = Date.now();
+        for (let i = 1; i <= 3; i++) journal.recordLink(event(String(i), now), now);
+        expect(journal.recordLink(event('delayed', now - 61_000), now)).toBe(1);
+        expect(journal.recordLink(event('fourth', now), now)).toBe(4);
     } finally {
         fixture.close();
     }

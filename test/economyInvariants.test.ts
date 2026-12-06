@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { randomUUID } from 'crypto';
 import { Collection } from 'discord.js';
 import { eq, sql } from 'drizzle-orm';
-import db from '../src/database/db.js';
+import db, { sqlite } from '../src/database/db.js';
 import {
     users,
     streaks,
@@ -22,6 +22,7 @@ import {
     getDailyReward,
 } from '../src/features/streaks/services/streakRules.js';
 import messageRewards, { applyMessage } from '../src/features/economy/events/messageCreate.js';
+import { pruneMessageReceipts } from '../src/features/economy/services/messageReceipts.js';
 import { config } from '../src/config.js';
 
 const identifiers: string[] = [];
@@ -161,6 +162,98 @@ describe('economy transactions', () => {
     });
 });
 
+describe('message reward retention', () => {
+    const week = 7 * 86_400_000;
+    const message = (id: string, sentAt: number, messageId = randomUUID()) =>
+        ({
+            id: messageId,
+            author: { id, bot: false },
+            content: 'Spaincraft',
+            channelId: config.channels.streaks,
+            guildId: 'guild',
+            createdAt: new Date(sentAt),
+            client,
+        }) as never;
+
+    test('pruned replays, malformed dates and excessive future drift cannot earn or check in', () => {
+        const id = user();
+        const now = Date.now();
+        const clock = spyOn(Date, 'now').mockReturnValue(now);
+        try {
+            const cooldown = config.economy.messageRewards.cooldownSeconds * 1000;
+            const old = now - week - cooldown - 60_001;
+            const messageId = randomUUID();
+            db.insert(messageRewardReceipts)
+                .values({
+                    messageId,
+                    guildId: 'guild',
+                    userId: id,
+                    sentAt: old,
+                    rewardEligible: true,
+                })
+                .run();
+            expect(pruneMessageReceipts()).toBe(1);
+            expect(applyMessage(message(id, old, messageId))).toBeUndefined();
+            for (const time of [Number.NaN, 0, now - week - 1, now + 60_001])
+                expect(applyMessage(message(id, time))).toBeUndefined();
+            expect(
+                db
+                    .select()
+                    .from(messageRewardReceipts)
+                    .where(eq(messageRewardReceipts.userId, id))
+                    .all(),
+            ).toHaveLength(0);
+            expect(db.select().from(streaks).where(eq(streaks.userId, id)).get()).toBeUndefined();
+            expect(db.select().from(users).where(eq(users.userId, id)).get()?.points).toBe(100);
+            expect(applyMessage(message(id, now + 60_000))?.streak?.streak).toBe(1);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    test('pruning preserves the cooldown immediately before the oldest admissible message', () => {
+        const id = user();
+        const now = Date.now();
+        const clock = spyOn(Date, 'now').mockReturnValue(now);
+        try {
+            const earliest = now - week;
+            const cooldown = config.economy.messageRewards.cooldownSeconds * 1000;
+            db.insert(messageRewardReceipts)
+                .values({
+                    messageId: randomUUID(),
+                    guildId: 'guild',
+                    userId: id,
+                    sentAt: earliest - cooldown + 1,
+                    rewardEligible: true,
+                })
+                .run();
+            expect(pruneMessageReceipts()).toBe(0);
+            const attempt = message(id, earliest);
+            expect(applyMessage(attempt)?.streak?.streak).toBe(1);
+            expect(applyMessage(attempt)).toBeUndefined();
+            expect(db.select().from(users).where(eq(users.userId, id)).get()?.points).toBe(100);
+            applyMessage(message(id, earliest + 1));
+            expect(
+                db.select().from(users).where(eq(users.userId, id)).get()?.points,
+            ).toBeGreaterThan(100);
+        } finally {
+            clock.mockRestore();
+        }
+    });
+
+    test('each pruning pass deletes at most 1,000 expired receipts', () => {
+        const id = user();
+        sqlite.run(
+            `WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<1001)
+             INSERT INTO message_reward_receipts(message_id,guild_id,user_id,sent_at,reward_eligible)
+             SELECT ? || n,'guild',?,1,0 FROM rows`,
+            [id, id],
+        );
+        expect(pruneMessageReceipts()).toBe(1000);
+        expect(pruneMessageReceipts()).toBe(1);
+    });
+});
+
 describe('atomic streak check-ins', () => {
     test('recognizes the regular -ar conjugation with or without accents', () => {
         const endings = [
@@ -188,7 +281,7 @@ describe('atomic streak check-ins', () => {
     test('the message transaction checks in for Spaincraft and its typos within longer words in the streaks channel', () => {
         const id = user();
         const message = {
-            createdAt: new Date('2026-11-13T13:00:00Z'),
+            createdAt: new Date(),
             author: { id, bot: false },
             guildId: 'guild',
             channelId: config.channels.streaks,

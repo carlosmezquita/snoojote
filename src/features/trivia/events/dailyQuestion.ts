@@ -43,9 +43,7 @@ async function runDailyQuestion(client: DiscordBot, mode: 'scheduled' | 'startup
         const channel = await client.channels.fetch(channelID);
 
         if (!channel || !channel.isTextBased()) {
-            client.logger.error(
-                `Daily Question Error: Channel ${channelID} not found or is not text-based.`,
-            );
+            client.logger.error('Daily Question channel unavailable or not text-based');
             return;
         }
 
@@ -55,6 +53,6 @@ async function runDailyQuestion(client: DiscordBot, mode: 'scheduled' | 'startup
             await triviaService.processDailyQuestion(channel as TextChannel, client);
         }
     } catch (error) {
-        client.logger.error(`Daily Question Error: Could not process ${mode}. ${error}`);
+        client.logger.error(`Daily Question failed during ${mode}`, { error });
     }
 }

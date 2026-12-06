@@ -84,7 +84,7 @@ export function createAiHandler(createAgent: () => Pick<Agent, 'getResponse'> = 
                             currentMessage = referencedMessage;
                             depth++;
                         } catch (err) {
-                            logger.warn(`Could not fetch referenced message: ${err}`);
+                            logger.warn('Could not fetch referenced message', { error: err });
                             break;
                         }
                     }
@@ -107,7 +107,8 @@ export function createAiHandler(createAgent: () => Pick<Agent, 'getResponse'> = 
                                           : '',
                                   )
                                   .join('');
-                    let content = stripLeadingThinking(raw);
+                    // Keep link destinations visible even when a model supplies a misleading label.
+                    let content = stripLeadingThinking(raw).replaceAll('](', '] (');
 
                     if (!content) {
                         logger.warn('AI response contained no visible content after sanitization');
@@ -126,7 +127,7 @@ export function createAiHandler(createAgent: () => Pick<Agent, 'getResponse'> = 
                         allowedMentions: { parse: [], repliedUser: false },
                     });
                 } catch (error) {
-                    logger.error('Error generating AI response:', error);
+                    logger.error('Error generating AI response', { error });
                     await message.reply(
                         'Ha ocurrido un fallo técnico. Por favor, inténtalo de nuevo más tarde.',
                     );
@@ -152,7 +153,12 @@ export default {
             return;
         await serveOnce('ai:' + message.id, () => ai.execute(message, client), {
             resource: 'ai:' + message.guildId + ':' + message.author.id,
-            ai: { cooldownMs: config.ai.cooldownSeconds * 1000, capacity: config.ai.maxConcurrent },
+            occurredAt: message.createdTimestamp,
+            ai: {
+                cooldownMs: config.ai.cooldownSeconds * 1000,
+                capacity: config.ai.maxConcurrent,
+                dailyRequests: config.ai.dailyRequests,
+            },
         });
     },
 };

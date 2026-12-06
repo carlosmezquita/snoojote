@@ -51,8 +51,8 @@ export const execute = async (member: GuildMember, client: DiscordBot) =>
                     await msg.react('👋');
                 }
             } catch (error) {
-                client.logger.error(`Welcome Error: ${error}`);
+                client.logger.error('Welcome failed', { error });
             }
         },
-        { followup: true },
+        { followup: true, occurredAt: member.joinedTimestamp },
     );

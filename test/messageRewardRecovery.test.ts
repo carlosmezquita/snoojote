@@ -17,6 +17,7 @@ test('a listener dying inside or after the reward transaction leaves exactly one
         join(folder, 'config/bot.config.json'),
     );
     const database = new Database(join(folder, 'data/database.sqlite'));
+    const sentAt = Date.now();
     try {
         for (const file of readdirSync(join(root, 'drizzle'))
             .filter((p) => p.endsWith('.sql'))
@@ -37,7 +38,7 @@ test('a listener dying inside or after the reward transaction leaves exactly one
                 const record=streaks.recordCheckIn.bind(streaks);
                 streaks.recordCheckIn=(...args)=>{record(...args);process.exit(73);};
             }
-            applyMessage({id:'shared',guildId:'guild',channelId:'reward-test',createdAt:new Date(1700000000000),
+            applyMessage({id:'shared',guildId:'guild',channelId:'reward-test',createdAt:new Date(${sentAt}),
                 content:'Spaincraft',author:{id:'member',bot:false},client:{channels:{cache:{filter:()=>new Map()}}}});
             if(process.env.PHASE==='after') process.exit(74);
         `,

@@ -203,6 +203,7 @@ describe('moderation isolation', () => {
         });
         const member = {
             id: 'user',
+            joinedTimestamp: Date.now(),
             user: { tag: 'user', createdTimestamp: Date.now() - 100 * 86_400_000 },
             guild: {
                 id: 'guild',
