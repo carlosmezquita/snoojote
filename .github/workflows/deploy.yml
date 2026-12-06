@@ -31,6 +31,7 @@ jobs:
                   KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
               run: |
                   set -euo pipefail
+                  umask 077
                   test -n "$SSH_KEY"
                   test -n "$KNOWN_HOSTS"
                   install -m 700 -d ~/.ssh

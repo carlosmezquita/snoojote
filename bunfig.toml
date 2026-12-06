@@ -1,2 +1,5 @@
 [test]
 preload = ["./test/setup.ts"]
+
+[install]
+minimumReleaseAge = 259200

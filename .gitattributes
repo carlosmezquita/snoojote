@@ -1,1 +1,4 @@
 *.sh text eol=lf
+ops/*.conf text eol=lf
+ops/*.service text eol=lf
+ops/*.sudoers text eol=lf

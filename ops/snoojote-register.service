@@ -1,0 +1,30 @@
+[Unit]
+Description=Register Snoojote Discord application commands
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=snoojote
+Group=snoojote
+WorkingDirectory=/opt/snoojote
+ExecStart=/usr/local/lib/snoojote/bun src/scripts/deployCommands.ts
+Environment=PATH=/usr/bin:/bin
+TimeoutStartSec=120
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+InaccessiblePaths=/var/lib/snoojote /var/lib/snoojote-build /opt/snoojote/.git
+ReadWritePaths=/opt/snoojote/data /opt/snoojote/logs
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -36,7 +36,7 @@ jobs:
             - name: Check VPS without restarting services
               id: check
               env:
-                  SSH_KEY: ${{ secrets.VPS_DEPLOY_KEY }}
+                  SSH_KEY: ${{ secrets.VPS_MONITOR_KEY }}
                   KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
                   VPS_HOST: ${{ vars.VPS_HOST }}
               run: |
@@ -51,13 +51,17 @@ jobs:
                   output=$(ssh -i ~/.ssh/security_key -o IdentitiesOnly=yes \
                     -o BatchMode=yes -o StrictHostKeyChecking=yes \
                     -o ConnectTimeout=15 -o ServerAliveInterval=15 \
-                    -o ServerAliveCountMax=4 "snoojote@$VPS_HOST" security-check 2>&1) || status=$?
-                  printf '%s\n' "$output"
-                  {
-                    echo 'findings<<SECURITY_FINDINGS'
-                    printf '%s\n' "$output" | grep '^ATTENTION:' || true
-                    echo SECURITY_FINDINGS
-                  } >> "$GITHUB_OUTPUT"
+                    -o ServerAliveCountMax=4 "snoojote-monitor@$VPS_HOST" security-check 2>&1) || status=$?
+                  # Never publish raw SSH diagnostics. Partial checks must always alert.
+                  if [[ $status == 0 ]]; then
+                    grep -Fxq 'VPS security checks passed. No services or settings were changed.' <<< "$output" || exit 1
+                  elif [[ $status == 1 ]] && grep -Eq '^[0-9]+ finding\(s\) need attention\. No services or settings were changed\.$' <<< "$output"; then
+                    {
+                      echo 'findings<<SECURITY_FINDINGS'
+                      grep '^ATTENTION:' <<< "$output" || true
+                      echo SECURITY_FINDINGS
+                    } >> "$GITHUB_OUTPUT"
+                  fi
                   exit "$status"
     alerts:
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}

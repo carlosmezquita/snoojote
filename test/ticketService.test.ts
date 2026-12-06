@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'crypto';
 import {
+    ChannelType,
     Collection,
     EmbedBuilder,
+    OverwriteType,
     PermissionFlagsBits,
     PermissionsBitField,
     type AttachmentBuilder,
@@ -44,8 +46,10 @@ type SentMessage = {
 
 const userIds: string[] = [];
 const originalLimit = config.tickets.maxOpenPerUser;
+const originalSupport = config.roles.support;
 afterEach(() => {
     config.tickets.maxOpenPerUser = originalLimit;
+    config.roles.support = originalSupport;
     for (const id of userIds.splice(0)) db.delete(tickets).where(eq(tickets.userId, id)).run();
 });
 
@@ -452,6 +456,15 @@ describe('complete ticket transcripts', () => {
 });
 
 describe('ticket lifecycle safety', () => {
+    function overwrite(id: string, type: OverwriteType, view: boolean) {
+        return {
+            id,
+            type,
+            allow: new PermissionsBitField(view ? PermissionFlagsBits.ViewChannel : 0n),
+            deny: new PermissionsBitField(view ? 0n : PermissionFlagsBits.ViewChannel),
+        };
+    }
+
     function lifecycleFixture() {
         const f = fixture();
         const id = randomUUID();
@@ -465,23 +478,50 @@ describe('ticket lifecycle safety', () => {
         let archiveGuildId = f.guild.id;
         let failFinalTranscript = false;
         const archiveMessages: SentMessage[] = [];
+        const ticketMessages: (SentMessage | string)[] = [];
+        const edits: Record<string, boolean>[] = [];
+        let ownerLookups = 0;
+        const requester = new Collection([
+            [f.user.id, overwrite(f.user.id, OverwriteType.Member, true)],
+        ]);
+        const grants = new Collection([
+            [f.guild.id, overwrite(f.guild.id, OverwriteType.Role, false)],
+            ['bot', overwrite('bot', OverwriteType.Member, true)],
+        ]);
+        let archiveType = ChannelType.GuildText;
+        let archiveId = 'archive-channel';
         const channel = {
             id,
+            fetch: async (force: boolean) => {
+                expect(force).toBe(true);
+                return channel;
+            },
             name: 'ticket',
             guild: { id: f.guild.id, name: 'guild' },
             messages: { fetch: async () => new Collection() },
             client: {
                 user: { id: 'bot' },
                 channels: {
-                    fetch: async () =>
-                        archiveAvailable
+                    fetch: async (destination: string, options: { force: boolean }) => {
+                        expect(destination).toBe(config.channels.transcripts);
+                        expect(options.force).toBe(true);
+                        return archiveAvailable
                             ? {
-                                  id: 'archive-channel',
+                                  id: archiveId,
+                                  type: archiveType,
+                                  permissionOverwrites: { cache: grants },
                                   guildId: archiveGuildId,
-                                  permissionsFor: () =>
-                                      new PermissionsBitField(
-                                          publicArchive ? PermissionFlagsBits.ViewChannel : 0n,
-                                      ),
+                                  guild: {
+                                      roles: {
+                                          everyone: {
+                                              permissions: new PermissionsBitField(
+                                                  publicArchive
+                                                      ? PermissionFlagsBits.Administrator
+                                                      : 0n,
+                                              ),
+                                          },
+                                      },
+                                  },
                                   isTextBased: () => true,
                                   send: async (message: SentMessage) => {
                                       if (failFinalTranscript && message.content.startsWith('📄'))
@@ -503,16 +543,31 @@ describe('ticket lifecycle safety', () => {
                                       };
                                   },
                               }
-                            : null,
+                            : null;
+                    },
                 },
-                users: { fetch: async () => null },
+                users: {
+                    fetch: async () => {
+                        ownerLookups++;
+                        return null;
+                    },
+                },
             },
             permissionOverwrites: {
-                edit: async () => {
+                cache: requester,
+                edit: async (target: string, change: Record<string, boolean>) => {
                     if (permissionFails) throw new Error('Missing overwrite permission');
+                    edits.push(change);
+                    if (change.ViewChannel !== undefined)
+                        requester.set(
+                            target,
+                            overwrite(target, OverwriteType.Member, change.ViewChannel),
+                        );
                 },
             },
-            send: async () => {},
+            send: async (message: SentMessage | string) => {
+                ticketMessages.push(message);
+            },
             delete: async () => {
                 if (deletionFails) throw new Error('Missing permissions');
                 deletes++;
@@ -524,6 +579,17 @@ describe('ticket lifecycle safety', () => {
             archives: () => archives,
             deletes: () => deletes,
             archiveMessages,
+            ticketMessages,
+            edits,
+            requester,
+            grants,
+            ownerLookups: () => ownerLookups,
+            useThread: () => {
+                archiveType = ChannelType.PrivateThread;
+            },
+            useTicket: () => {
+                archiveId = id;
+            },
             publicArchive: () => {
                 publicArchive = true;
             },
@@ -561,6 +627,94 @@ describe('ticket lifecycle safety', () => {
                 ],
             ])) as never;
     }
+
+    test('closing, reopening and deleting never restore a removed requester or share the archive', async () => {
+        const f = lifecycleFixture();
+        const service = f.service(async () => new Response(screenshotBytes));
+        const staff = { id: 'staff', toString: () => 'staff' } as unknown as User;
+        await service.removeUser(f.channel, f.user, staff);
+        addEvidence(f.channel);
+        await service.closeTicket(f.channel, staff);
+        await service.reopenTicket(f.channel, staff);
+        await service.deleteTicket(f.channel, staff);
+        expect(f.edits).toEqual([{ ViewChannel: false, SendMessages: false, AttachFiles: false }]);
+        expect(f.ownerLookups()).toBe(0);
+        expect(f.archives()).toBe(4);
+        expect((f.archiveMessages[1].files![0].attachment as Buffer).toString()).toContain(
+            'Evidence',
+        );
+        expect(JSON.stringify(f.ticketMessages)).not.toContain('Evidence');
+        for (const message of f.ticketMessages)
+            if (typeof message !== 'string') expect(message.files).toBeUndefined();
+        expect(f.rows()[0].status).toBe('deleted');
+    });
+
+    test('missing owner grants stay absent and ordinary closures only toggle writing', async () => {
+        for (const active of [true, false]) {
+            const f = lifecycleFixture();
+            if (!active) f.requester.clear();
+            await f.service().closeTicket(f.channel, f.user);
+            await f.service().reopenTicket(f.channel, f.user);
+            expect(f.edits).toEqual(
+                active
+                    ? [
+                          { SendMessages: false, AttachFiles: false },
+                          { SendMessages: true, AttachFiles: true },
+                      ]
+                    : [],
+            );
+            expect(f.ownerLookups()).toBe(0);
+            expect(f.ticketMessages[0]).not.toHaveProperty('files');
+        }
+    });
+
+    test('rejects individual, non-staff, implicit, thread and self archives before touching evidence', async () => {
+        for (const kind of ['member', 'role', 'implicit', 'thread', 'self']) {
+            const f = lifecycleFixture();
+            addEvidence(f.channel);
+            if (kind === 'implicit') f.grants.delete(f.guild.id);
+            else if (kind === 'thread') f.useThread();
+            else if (kind === 'self') f.useTicket();
+            else
+                f.grants.set(
+                    'outsider',
+                    overwrite(
+                        'outsider',
+                        kind === 'role' ? OverwriteType.Role : OverwriteType.Member,
+                        true,
+                    ),
+                );
+            let downloads = 0;
+            const service = f.service(async () => {
+                downloads++;
+                return new Response(screenshotBytes);
+            });
+            await expect(service.closeTicket(f.channel, f.user)).rejects.toThrow('privado');
+            await expect(service.deleteTicket(f.channel, f.user)).rejects.toThrow('privado');
+            expect(downloads).toBe(0);
+            expect(f.archives()).toBe(0);
+            expect(f.deletes()).toBe(0);
+            expect(f.rows()[0].status).toBe('open');
+        }
+    });
+
+    test('allows staff role access but rechecks the destination after downloading evidence', async () => {
+        const f = lifecycleFixture();
+        config.roles.support = 'support';
+        f.grants.set('support', overwrite('support', OverwriteType.Role, true));
+        addEvidence(f.channel);
+        const service = f.service(async () => {
+            f.grants.set('guest', overwrite('guest', OverwriteType.Member, true));
+            return new Response(screenshotBytes);
+        });
+        await expect(service.deleteTicket(f.channel, f.user)).rejects.toThrow('privado');
+        expect(f.grants.has('guest')).toBe(true);
+        expect(f.archives()).toBe(0);
+        expect(f.deletes()).toBe(0);
+        f.grants.delete('guest');
+        await f.service(async () => new Response(screenshotBytes)).deleteTicket(f.channel, f.user);
+        expect(f.deletes()).toBe(1);
+    });
 
     test('copies actual evidence before deleting, with retrievable message references in the transcript', async () => {
         const f = lifecycleFixture();
