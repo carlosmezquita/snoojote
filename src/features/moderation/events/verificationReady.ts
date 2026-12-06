@@ -5,12 +5,12 @@ import verificationService from '../services/VerificationService.js';
 import {
     checkpoint,
     unstartedMemberships,
-    forgetUnstarted,
     lastObserved,
     membershipKey,
     pendingMemberships,
 } from '../services/verificationJournal.js';
 import { ensureSuspectLock } from '../services/suspectLock.js';
+import { checkMembership, sweepDepartures } from '../services/verificationDeparture.js';
 
 export const name = Events.ClientReady;
 export const once = true;
@@ -60,25 +60,19 @@ export async function drainQuarantines(guild: Guild, client: DiscordBot) {
         const [guildId, userId] = JSON.parse(key) as [string, string, number];
         if (guild.id !== guildId) continue;
         try {
-            const member = await guild.members.fetch({ user: userId, force: true });
-            if (membershipKey(member) !== key) {
-                forgetUnstarted(key);
-                continue;
-            }
+            const member = await checkMembership(guild, key);
+            if (!member) continue;
             await verificationService.handleMemberJoin(
                 member,
                 client,
                 member.joinedTimestamp! - member.user.createdTimestamp,
             );
         } catch (error) {
-            if (error && typeof error === 'object' && 'code' in error && error.code === 10007)
-                forgetUnstarted(key);
-            else
-                client.logger.error('Verification handoff failed; will retry', {
-                    guildId,
-                    userId,
-                    error,
-                });
+            client.logger.error('Verification handoff failed; will retry', {
+                guildId,
+                userId,
+                error,
+            });
         }
     }
 }
@@ -109,7 +103,24 @@ export const execute = async (client: DiscordBot) => {
                 busy = false;
             }
         };
+        let sweeping = false;
+        const sweep = async () => {
+            if (sweeping || !client.isReady()) return;
+            sweeping = true;
+            try {
+                await sweepDepartures(guild);
+            } catch (error) {
+                client.logger.error('Verification departure check failed; will retry', {
+                    guildId: guild.id,
+                    error,
+                });
+            } finally {
+                sweeping = false;
+            }
+        };
         await tick();
+        void sweep();
+        setInterval(() => void sweep(), 300_000).unref();
         setInterval(() => void tick(), 30_000).unref();
         setInterval(
             () =>

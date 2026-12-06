@@ -94,10 +94,29 @@ export function unstartedMemberships() {
         .where(unstarted)
         .all();
 }
-export function forgetUnstarted(key: string) {
-    db.delete(verificationJournal)
-        .where(and(eq(verificationJournal.membership, key), unstarted))
-        .run();
+// Use the membership primary key for a prefix range instead of scanning
+// every verification in the server whenever any user leaves.
+export function pendingKeysFor(ids: string[], after = '', limit = -1) {
+    const prefix = JSON.stringify(ids).slice(0, -1) + ',';
+    return sqlite
+        .query<{ membership: string }, [string, string, string, number]>(
+            `SELECT membership FROM verification_journal
+             WHERE membership >= ? AND membership < ? AND membership > ? AND status='pending'
+             ORDER BY membership LIMIT ?`,
+        )
+        .all(prefix, prefix + '\uffff', after, limit)
+        .map((row) => row.membership);
+}
+
+export function forgetDeparted(key: string, challenge: string | null, userId: string) {
+    // Both gateway processes can receive the same removal. Fence the REST
+    // result against a completed answer, a replacement challenge or active work.
+    sqlite.run(
+        `DELETE FROM verification_journal
+         WHERE membership=? AND status='pending' AND challenge IS ?
+           AND NOT EXISTS (SELECT 1 FROM gateway_work WHERE resource=? AND finished=0)`,
+        [key, challenge, 'verify:' + userId],
+    );
 }
 
 export function claimAnswer(membership: string, id: string) {
