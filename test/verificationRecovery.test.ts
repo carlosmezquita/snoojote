@@ -23,6 +23,58 @@ import {
     reconcileGuild,
 } from '../src/features/moderation/events/verificationReady.js';
 import type { DiscordBot } from '../src/core/client.js';
+import { checkDeparture } from '../src/features/moderation/services/verificationDeparture.js';
+
+for (const stage of ['create', 'send']) {
+    test(`a departure during CAPTCHA ${stage} removes the unfinished channel without reviving the journal`, async () => {
+        const memory = new VerificationStateService();
+        const primary = new VerificationService(memory, {
+            generateCaptchaText: () => 'ABCDE',
+            drawCaptchaImage: async () => Buffer.from('fixture'),
+        });
+        const actions: string[] = [];
+        const guild = {
+            id: 'leave-during-' + stage,
+            members: {
+                fetch: async () => {
+                    throw Object.assign(new Error('left'), { code: 10007 });
+                },
+            },
+            channels: {
+                fetch: async () => null,
+                create: async () => {
+                    if (stage === 'create') await checkDeparture(member.guild, member.id);
+                    return {
+                        id: 'new-channel',
+                        send: async () => {
+                            actions.push('send');
+                            await checkDeparture(member.guild, member.id);
+                            return { id: 'message' };
+                        },
+                        delete: async () => {
+                            actions.push('delete');
+                        },
+                    };
+                },
+            },
+        };
+        const member = {
+            id: 'joining',
+            guild,
+            joinedTimestamp: 12345,
+            user: { username: 'joining', createdTimestamp: 100 },
+            roles: { add: async () => {}, cache: { has: () => true } },
+        } as unknown as GuildMember;
+        const client = {
+            user: { id: 'bot' },
+            logger: { info: () => {}, warn: () => {}, error: () => {} },
+        } as unknown as DiscordBot;
+        await primary.handleMemberJoin(member, client, 12245);
+        expect(actions).toEqual(stage === 'create' ? ['delete'] : ['send', 'delete']);
+        expect(readVerification(membershipKey(member))).toBeUndefined();
+        expect(memory.has(member.id, guild.id)).toBe(false);
+    });
+}
 
 test('a restarted verifier restores the same membership, challenge, attempts and deadline', async () => {
     const guild = {

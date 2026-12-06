@@ -27,6 +27,7 @@ import { config } from '../../../config.js';
 import {
     discardVerification,
     membershipKey,
+    publishChallenge,
     readVerification,
     saveVerification,
 } from './verificationJournal.js';
@@ -127,6 +128,8 @@ export class VerificationService {
             };
             // Never leave an unmarked manual reservation for the automatic recovery worker.
             if (actor) saveVerification(key, state);
+            const reservation = readVerification(key);
+            if (reservation?.status !== 'pending') return;
             if (!saved) await member.roles.add(this.SUSPECT_ROLE_ID);
             client.logger.info('Assigned suspect role for verification', {
                 userId: member.id,
@@ -140,19 +143,34 @@ export class VerificationService {
                 client,
             );
 
+            if (readVerification(key)?.status !== 'pending') return;
             const channel = await this.createVerificationChannel(guild, member, client);
             if (!channel) return;
 
             state.channelId = channel.id;
 
-            const payload = await this.generateChallengePayload(
-                member.id,
-                this.MAX_ATTEMPTS,
-                state,
-            );
-            const msg = await channel.send(payload);
-            state.mainMsgId = msg.id;
-            saveVerification(key, state);
+            let published = false;
+            try {
+                if (readVerification(key)?.status !== 'pending') return;
+                const payload = await this.generateChallengePayload(
+                    member.id,
+                    this.MAX_ATTEMPTS,
+                    state,
+                );
+                if (readVerification(key)?.status !== 'pending') return;
+                const msg = await channel.send(payload);
+                state.mainMsgId = msg.id;
+                published = publishChallenge(key, reservation.challenge, state);
+                if (!published) return;
+            } finally {
+                if (!published)
+                    await this.deleteVerificationChannel(
+                        channel.id,
+                        client,
+                        'verification setup cancelled',
+                        channel,
+                    );
+            }
             this.setupTimers(state, member, channel, client);
             this.state.set(member.id, state);
             return true;
