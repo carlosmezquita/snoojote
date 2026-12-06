@@ -7,8 +7,8 @@ Use the checkout at `/opt/snoojote` and the root-owned runtime at
 `.env`. Copy `config/bot.config.example.json` to `config/bot.config.json` and
 replace the placeholder application, guild, channel and role IDs. Enable the
 Server Members, Message Content and Presence intents in the Discord developer
-portal. Position the bot role above the roles it manages. Run `bun run deploy`
-to register commands and `bun run start` to start the gateway process.
+portal. Position the bot role above the roles it manages. In production, use
+the isolated registration unit and run the gateways under systemd.
 
 ### Deployment credentials and bootstrap
 
@@ -20,27 +20,24 @@ secret. Its root-owned `/etc/ssh/authorized_keys/snoojote` entry uses:
 restrict,command="/usr/local/lib/snoojote/deploy-gateway" ssh-ed25519 PUBLIC_KEY snoojote-production-actions
 ```
 
-The forced command accepts a full SHA matching current `origin/main` to run that
-commit's `ops/deploy.sh`, or the exact `security-check` command to run the root-owned,
-unprivileged monitoring script. It cannot open an interactive shell or forward
+The forced command accepts a full SHA matching current `origin/main` and runs
+the root-owned `/usr/local/lib/snoojote/deploy`. It cannot open a shell or forward
 ports. The SSH daemon independently forces the same gateway for this account.
 The dedicated account is not in `sudo`, `lxd`, or other administrative groups.
-Its sudoers rule permits only the exact bot start, stop, and status commands.
+Its sudoers rule permits the exact bot start, stop and status commands and
+starting the fixed build and registration units.
 It fetches the public repository over HTTPS and holds no personal GitHub key.
 Existing personal SSH keys are not reused.
 
-Install the gateway once, from this repository:
-
-```bash
-sudo install -o root -g root -m 755 ops/deploy-gateway.sh /usr/local/lib/snoojote/deploy-gateway
-```
+Follow the [isolated deployment installation guide](../ops/INSTALL-HARDENING.md).
+Provision monitoring separately before switching the deployment gateway.
 
 Store the verified VPS SSH host-key entries in `VPS_KNOWN_HOSTS` and the VPS address
 in the production environment variable `VPS_HOST`. The workflow requires strict host checking.
 The `production` GitHub environment should allow `main` and have no required
-reviewers for unattended deployment. No Discord credentials are stored in Actions.
-If the gateway itself changes, reinstall the file above separately; it lives
-outside the working tree so a code rollback cannot remove the SSH entry point.
+reviewers for unattended deployment. Only the alerts job needs the Discord
+security webhook. Keep the bot token on the VPS. Changes to installed scripts
+and units require an administrator to review and reinstall the corresponding files.
 
 The bot service has `NoNewPrivileges=true`, an empty capability set, a private
 temporary directory, and a read-only filesystem except for its data and logs.
@@ -53,7 +50,9 @@ only. It does not check out PR code, download PR artifacts, or restore shared
 caches. Fork pull requests run the unprivileged quality workflow without
 production secrets. Quality actions are pinned to commit SHAs, and checkout
 does not persist its GitHub token. Repository secret scanning and push protection
-are enabled; main is protected against deletion and force pushes.
+are enabled. Main requires a pull request, resolved review conversations and
+the up-to-date GitHub Actions `Quality gate` check. Deletion and force pushes
+are blocked. With one maintainer the ruleset requires zero independent approvals.
 
 Repository write access remains a production trust boundary: code you merge to
 `main` and its dependencies can access the bot token and its data. The sandbox
@@ -71,7 +70,7 @@ and GitHub concurrency prevent overlapping deployments. The deployer refuses
 tracked local edits, non-forward upgrades, missing runtime configuration, and
 unreviewed schema changes before stopping the bot.
 
-Changes limited to `README.md` and Markdown files under `docs/` advance the checkout without restarting or registering commands. For other changes, the deployer extracts the tested revision into a temporary directory and installs its locked dependencies while the current bot serves traffic. Preparation failures leave the running release in place.
+Changes limited to `README.md` and Markdown files under `docs/` advance the checkout without restarting or registering commands. For other changes the deployer archives the tested revision. The isolated builder installs the locked dependencies with scripts disabled, compiles Canvas from source and tests CAPTCHA rendering while the current bot serves traffic. Preparation failures leave the running release in place.
 
 After preparation, it creates a consistent SQLite backup in `/var/lib/snoojote/snoojote-backups`, stops the service, checks out the tested commit, swaps dependency directories, restarts,
 and waits up to 60 seconds for a fresh `Bot logged in` message. It then registers
@@ -82,7 +81,7 @@ database automatically.
 
 On cutover failure, it restores the previous checkout and dependency directory and attempts to restart the service.
 The Actions run stays failed even if recovery succeeds. If command registration
-partially succeeded before failing, rerun `bun run deploy` from the recovered
+partially succeeded before failing, rerun `sudo systemctl start snoojote-register.service` from the recovered
 checkout to restore the previous command definitions. Check backup disk usage
 periodically; backups are retained until you remove them.
 
@@ -91,6 +90,12 @@ To redeploy, rerun Quality for current main. To roll back code, revert the relea
 ## Security maintenance
 
 ### Dependency checks and updates
+
+Bun waits 72 hours before resolving new releases. Frozen installs preserve
+already locked versions. For lockfile PRs, Quality runs the base revision's
+checker before install. New versions need npm timestamps and matching registry
+integrity. Changes to previously trusted digests require manual investigation.
+Keep the explicit lifecycle allowlist under review when updating native packages.
 
 GitHub's **Security monitoring** workflow audits the locked dependencies every
 day at 07:17 UTC and can also run manually from Actions. It installs with
@@ -108,8 +113,8 @@ checked deployment runs. A test pass cannot prove a dependency is trustworthy.
 
 ### VPS checks
 
-The daily workflow uses the existing production-only SSH identity to invoke the
-exact `security-check` command. The root-owned gateway dispatches this command
+The daily workflow uses `VPS_MONITOR_KEY` for the separate `snoojote-monitor`
+SSH account. Its root-owned gateway accepts only `security-check` and delegates
 to `/usr/local/lib/snoojote/security-check`, running as the unprivileged bot
 account. The monitoring script never opens secrets or private keys, changes
 configuration, installs packages, restarts services, or reboots the server.
@@ -164,11 +169,27 @@ As the VPS administrator, install reviewed versions of these files:
 
 ```bash
 sudo install -o root -g root -m 755 ops/security-check.sh /usr/local/lib/snoojote/security-check
-sudo install -o root -g root -m 755 ops/deploy-gateway.sh /usr/local/lib/snoojote/deploy-gateway
+sudo install -d -o root -g root -m 0755 /var/empty/snoojote-monitor
+getent passwd snoojote-monitor >/dev/null || sudo useradd --system --user-group --no-create-home --home-dir /var/empty/snoojote-monitor --shell /bin/sh snoojote-monitor
+sudo install -o root -g root -m 0755 ops/monitor-gateway.sh /usr/local/lib/snoojote/monitor-gateway
+sudo visudo -cf ops/snoojote-monitor.sudoers
+sudo install -o root -g root -m 0440 ops/snoojote-monitor.sudoers /etc/sudoers.d/snoojote-monitor
+sudo visudo -c
 sudo install -m 644 ops/99-snoojote-security-updates.conf /etc/apt/apt.conf.d/99-snoojote-security-updates
 sudo install -m 644 ops/60-snoojote-needrestart.conf /etc/needrestart/conf.d/60-snoojote.conf
 sudo -H -u snoojote /usr/local/lib/snoojote/security-check
 ```
+
+Generate a dedicated Ed25519 monitoring key on the administrator's device.
+Store its private half only in the production environment's `VPS_MONITOR_KEY`.
+Install its public half as a root-owned, mode 0644 file at
+`/etc/ssh/authorized_keys/snoojote-monitor`, prefixed with
+`restrict,command="/usr/local/lib/snoojote/monitor-gateway"`. Install
+`ops/snoojote.sshd.conf` as `/etc/ssh/sshd_config.d/80-snoojote.conf`.
+Keep an administrator session open, run `sudo sshd -t` before reloading SSH,
+then verify the new login succeeds only for `security-check`. Other requests
+must return status 64. The monitor can run just the checker with no arguments
+as the deployment user. Never substitute the deployment key if monitoring fails.
 
 The check exits nonzero for anything needing attention. After resolving a finding,
 run **Security monitoring** manually to verify it. A successful check sends no message.
@@ -224,6 +245,13 @@ while leaving a purchase pending, or manually change roles involved in a pending
 
 #### Incomplete Tickets and Verification
 
+Manual challenges require a staff initiator with both Moderate Members and Kick
+Members, sufficient role hierarchy, and a nonstaff target the bot can kick.
+The journal binds the initiator to their guild membership. Before a manual
+kick the bot checks that membership and the current permissions again.
+Legacy pending challenges without an initiator marker require moderator
+review before any expulsion. Automatic challenges are explicitly marked.
+
 A creating ticket reserves capacity before Discord channel creation. Its channel topic contains
 `snoojote-ticket:<record ID>` so recovery can locate the channel if the create response is lost.
 Failed cleanup retains `creation_failed` state and capacity until deletion is confirmed. Recovery
@@ -265,8 +293,11 @@ For a legacy bot cutover, preserve its config, storage, transcripts, secrets and
   embed; source modal URLs expire.
   Reports can still be submitted without images, with further evidence attached in the ticket.
   At most two file-transfer jobs run at once; excess submissions receive a retry message.
-- Ticket closure/deletion requires a successful transcript archive in a different channel in the
-  same guild that denies `ViewChannel` to `@everyone`. Restrict other role access to staff too.
+- Ticket closure/deletion requires a successful transcript archive in a different text channel in the
+  same guild that explicitly denies `ViewChannel` to `@everyone`. Only the configured ticket staff
+  roles and the bot member can have explicit viewing grants. Administrator permissions still apply.
+  Check the archive with `bun src/scripts/verifyArchive.ts` before changing access. Full transcripts
+  stay in the archive. Closing or reopening preserves revoked requester access.
   Archives include embeds (opening form answers and the announced estimate), message/author IDs,
   and actual attachment files copied to archive messages. The transcript maps each original file
   to its archive message, so retrieval does not depend on an expired CDN link. Older

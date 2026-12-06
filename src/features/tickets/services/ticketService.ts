@@ -16,11 +16,12 @@ import db from '../../../database/db.js';
 import { tickets } from '../../../database/schema.js';
 import { config } from '../../../config.js';
 import { createEmbed, Colors } from '../../../shared/utils/embeds.js';
-import { DMService, DMType } from '../../../shared/services/DMService.js';
+import { DMService } from '../../../shared/services/DMService.js';
 import { type TicketOptionConfig } from '../config/TicketConfig.js';
 import logger from '../../../utils/logger.js';
 import { formatDuration } from './waitTimeEstimator.js';
 import { getTicketStaffRoleIds } from '../utils/ticketStaff.js';
+import { archiveProblem } from '../utils/archivePolicy.js';
 import { randomUUID } from 'crypto';
 import responseTimeService from './responseTimeService.js';
 import { SerialQueue } from '../../../shared/services/SerialQueue.js';
@@ -350,6 +351,24 @@ export class TicketService {
         await channel.send(`➖ ${actor.toString()} retiró a ${user.toString()} del ticket.`);
     }
 
+    private async setRequesterWriting(channel: TextChannel, userId: string, enabled: boolean) {
+        // Discord replaces the entire overwrite. Merge against current grants, never a stale
+        // pre-removal view. Only an explicit staff add can restore a removed requester.
+        const current = await channel.fetch(true);
+        const grant = current.permissionOverwrites.cache.get(userId);
+        if (
+            grant?.type !== OverwriteType.Member ||
+            !grant.allow.has(PermissionFlagsBits.ViewChannel, false) ||
+            grant.deny.has(PermissionFlagsBits.ViewChannel, false)
+        )
+            return;
+        await current.permissionOverwrites.edit(
+            userId,
+            { SendMessages: enabled, AttachFiles: enabled },
+            { type: OverwriteType.Member },
+        );
+    }
+
     async closeTicket(
         channel: TextChannel,
         closer: User,
@@ -364,19 +383,8 @@ export class TicketService {
         // A failed or oversized export must leave the ticket open and recoverable.
         const attachments = new Map<string, TranscriptAttachment>();
         const text = await this.buildTranscript(channel, attachments);
-        const transcript = await this.sendTranscriptToLog(
-            channel,
-            ticket,
-            closer,
-            reason,
-            text,
-            attachments,
-        );
-        await channel.permissionOverwrites.edit(ticket.userId, {
-            ViewChannel: true,
-            SendMessages: false,
-            AttachFiles: false,
-        });
+        await this.sendTranscriptToLog(channel, ticket, closer, reason, text, attachments);
+        await this.setRequesterWriting(channel, ticket.userId, false);
         const closedAt = new Date();
         db.transaction((tx) => {
             tx.update(tickets)
@@ -396,11 +404,9 @@ export class TicketService {
             );
         });
 
-        await this.sendTranscriptToOwner(channel, ticket, closer, reason, transcript);
-
         await channel.send({
             content: `🔒 Ticket cerrado por ${closer.toString()}.\n**Motivo:** ${reason}`,
-            files: [this.transcriptFile(channel, transcript)],
+            allowedMentions: { parse: [] },
             components: [this.closedTicketControls()],
         });
     }
@@ -445,25 +451,19 @@ export class TicketService {
                 .run();
         });
 
-        await channel.permissionOverwrites
-            .edit(ticket.userId, {
-                ViewChannel: true,
-                SendMessages: true,
-                AttachFiles: true,
-            })
-            .catch((error) => {
-                db.update(tickets)
-                    .set({
-                        status: ticket.status,
-                        closedAt: ticket.closedAt,
-                        closedBy: ticket.closedBy,
-                        closeReason: ticket.closeReason,
-                        deletedAt: ticket.deletedAt,
-                    })
-                    .where(eq(tickets.id, ticket.id))
-                    .run();
-                throw error;
-            });
+        await this.setRequesterWriting(channel, ticket.userId, true).catch((error) => {
+            db.update(tickets)
+                .set({
+                    status: ticket.status,
+                    closedAt: ticket.closedAt,
+                    closedBy: ticket.closedBy,
+                    closeReason: ticket.closeReason,
+                    deletedAt: ticket.deletedAt,
+                })
+                .where(eq(tickets.id, ticket.id))
+                .run();
+            throw error;
+        });
 
         await channel.send({
             content: `🔓 Ticket reabierto por ${actor.toString()}.`,
@@ -483,18 +483,11 @@ export class TicketService {
         const ticket = await this.requireTicket(channel);
         const attachments = new Map<string, TranscriptAttachment>();
         const text = await this.buildTranscript(channel, attachments);
-        const transcript = await this.sendTranscriptToLog(
-            channel,
-            ticket,
-            actor,
-            reason,
-            text,
-            attachments,
-        );
+        await this.sendTranscriptToLog(channel, ticket, actor, reason, text, attachments);
 
         await channel.send({
             content: `🗑️ Eliminando ticket por ${actor.toString()}. La transcripción se ha archivado.`,
-            files: [this.transcriptFile(channel, transcript)],
+            allowedMentions: { parse: [] },
         });
         await channel.delete(`Ticket deleted by ${actor.tag}`);
         // Preserve a retryable ticket when Discord rejects deletion.
@@ -547,7 +540,7 @@ export class TicketService {
                 [...messages.values()].reverse().map((msg) => {
                     if (archiveAttachments) {
                         for (const attachment of msg.attachments.values()) {
-                            // Closing posts a transcript back into the ticket. Its original archive
+                            // Older releases posted transcripts into tickets. Their original archive
                             // already exists; recopying it on deletion consumes the evidence budget.
                             if (
                                 msg.author.id === channel.client.user?.id &&
@@ -712,39 +705,36 @@ export class TicketService {
         });
     }
 
-    private async sendTranscriptToOwner(
-        channel: TextChannel,
-        ticket: TicketRecord,
-        closer: User,
-        reason: string,
-        transcript: string,
-    ) {
-        const owner = await channel.client.users.fetch(ticket.userId).catch(() => null);
-        if (!owner) {
-            logger.warn('Failed to fetch ticket owner for transcript delivery', {
-                channelId: channel.id,
-                ticketOwnerId: ticket.userId,
-            });
-            return;
-        }
+    private async requireStaffArchive(channel: TextChannel): Promise<TextChannel> {
+        const archive = await channel.client.channels
+            .fetch(config.channels.transcripts, { force: true })
+            .catch(() => null);
+        if (!archive)
+            throw new Error(
+                'Ticket transcript log channel is unavailable; the ticket was preserved.',
+            );
 
-        const dmSent = await DMService.send({
-            user: owner,
-            type: DMType.Info,
-            title: 'Ticket Closed / Ticket Cerrado',
-            description: `Ticket closed by ${closer.tag}.\nTicket cerrado por ${closer.tag}.\n\n**Reason / Motivo:** ${reason}`,
-            fields: [
-                { name: 'Server', value: channel.guild.name, inline: true },
-                { name: 'Ticket', value: channel.name, inline: true },
-            ],
-            files: [this.transcriptFile(channel, transcript)],
-        });
-        if (!dmSent) {
-            logger.info('Ticket transcript DM was not delivered to owner', {
-                channelId: channel.id,
-                ticketOwnerId: ticket.userId,
-            });
-        }
+        if (
+            archive.type !== ChannelType.GuildText ||
+            archive.id === channel.id ||
+            archiveProblem(
+                archive.type,
+                archive.guildId,
+                channel.guild.id,
+                channel.client.user.id,
+                archive.guild.roles.everyone.permissions.has(PermissionFlagsBits.Administrator),
+                archive.permissionOverwrites.cache.map(({ id, type, allow, deny }) => ({
+                    id,
+                    type,
+                    allow: allow.bitfield.toString(),
+                    deny: deny.bitfield.toString(),
+                })),
+            )
+        )
+            throw new TicketAttachmentError(
+                'El canal de transcripciones debe ser privado, de este servidor y exclusivo del equipo. El ticket se conserva.',
+            );
+        return archive;
     }
 
     private async sendTranscriptToLog(
@@ -754,37 +744,9 @@ export class TicketService {
         reason: string,
         transcript: string,
         attachments: ReadonlyMap<string, TranscriptAttachment>,
-    ) {
-        const logChannel = await channel.client.channels
-            .fetch(config.channels.transcripts)
-            .catch((error) => {
-                logger.warn('Failed to fetch ticket transcript log channel', {
-                    channelId: channel.id,
-                    transcriptChannelId: config.channels.transcripts,
-                    error,
-                });
-                return null;
-            });
-        if (!logChannel || !logChannel.isTextBased() || !('send' in logChannel)) {
-            logger.warn('Ticket transcript log channel is unavailable', {
-                channelId: channel.id,
-                transcriptChannelId: config.channels.transcripts,
-            });
-            throw new Error(
-                'Ticket transcript log channel is unavailable; the ticket was preserved.',
-            );
-        }
-        if (
-            !('guildId' in logChannel) ||
-            logChannel.guildId !== channel.guild.id ||
-            logChannel.id === channel.id ||
-            !('permissionsFor' in logChannel) ||
-            !logChannel.permissionsFor(channel.guild.id) ||
-            logChannel.permissionsFor(channel.guild.id)!.has(PermissionFlagsBits.ViewChannel)
-        )
-            throw new TicketAttachmentError(
-                'El canal de transcripciones debe ser privado y pertenecer a este servidor. El ticket se conserva.',
-            );
+    ): Promise<void> {
+        // Preflight before downloading evidence, then recheck after each external transfer.
+        if (attachments.size) await this.requireStaffArchive(channel);
 
         return withAttachmentTransfer(async () => {
             try {
@@ -797,7 +759,8 @@ export class TicketService {
                         this.attachmentFetcher,
                         signal,
                     );
-                    const archived = await logChannel.send({
+                    const destination = await this.requireStaffArchive(channel);
+                    const archived = await destination.send({
                         content: `📎 Evidence for ticket ${ticket.id} (${channel.id}); source message ${messageId}.`,
                         allowedMentions: { parse: [] },
                         files: [new AttachmentBuilder(data, { name: archiveFilename(attachment) })],
@@ -827,12 +790,12 @@ export class TicketService {
                     throw new Error(
                         'Transcript and attachment manifest exceed the 8 MiB export budget; ticket preserved.',
                     );
-                await logChannel.send({
+                const destination = await this.requireStaffArchive(channel);
+                await destination.send({
                     content: `📄 Transcript for ${channel.name}\nOwner: <@${ticket.userId}>\nAction by: ${actor.toString()}\nReason: ${reason}`,
                     allowedMentions: { parse: [] },
                     files: [this.transcriptFile(channel, transcript)],
                 });
-                return transcript;
             } catch (error) {
                 logger.error('Failed to send ticket transcript to log channel', {
                     channelId: channel.id,

@@ -1,0 +1,32 @@
+[Unit]
+Description=Build and test Snoojote dependencies without production credentials
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=snoojote-build
+Group=snoojote-build
+ExecStart=/usr/local/lib/snoojote/build-release
+TimeoutStartSec=8min
+Nice=10
+IOSchedulingClass=idle
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+InaccessiblePaths=/opt/snoojote /var/lib/snoojote
+ReadOnlyPaths=/var/lib/snoojote-build/input
+ReadWritePaths=/var/lib/snoojote-build/output
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

@@ -1,5 +1,6 @@
 import { isWorking } from '../../../core/restartDispatch.js';
 import { claimAnswer } from './verificationJournal.js';
+import { canChallenge } from './manualChallenge.js';
 import {
     type GuildMember,
     ChannelType,
@@ -57,22 +58,24 @@ export class VerificationService {
         member: GuildMember,
         client: DiscordBot,
         accountAgeMs: number,
-        manual = false,
-    ) {
+        actor?: GuildMember,
+    ): Promise<boolean | void> {
         const guild = member.guild;
         const sessionKey = `${guild.id}:${member.id}`;
         const key = membershipKey(member);
+        if (actor && (!canChallenge(actor, member) || member.roles.cache.has(this.SUSPECT_ROLE_ID)))
+            return;
         const active = this.state.get(member.id, guild.id);
         if (active && active.membership !== key)
             this.cleanupVerificationSession(member.id, guild.id, client, 'previous membership', 0);
         if (this.state.has(member.id, guild.id) || this.starting.has(sessionKey)) return;
         const record = readVerification(key);
-        if (!manual && record?.status === 'completed') return;
+        if (actor ? record?.status === 'pending' : record?.status === 'completed') return;
         this.starting.add(sessionKey);
 
         try {
-            if (!record || record.status === 'completed') saveVerification(key);
-            if (record?.challenge && isWorking('verify:' + member.id) && !manual)
+            if (!record && !actor) saveVerification(key);
+            if (record?.challenge && isWorking('verify:' + member.id))
                 throw new Error('Verification interaction is still completing');
             const saved: VerificationState | undefined = record?.challenge
                 ? JSON.parse(record.challenge)
@@ -104,7 +107,27 @@ export class VerificationService {
                     return;
                 }
             }
-            await member.roles.add(this.SUSPECT_ROLE_ID);
+            const state: VerificationState = {
+                guildId: guild.id,
+                membership: key,
+                manual: saved
+                    ? saved.manual
+                    : actor
+                      ? { actorId: actor.id, joinedTimestamp: actor.joinedTimestamp! }
+                      : null,
+                challengeId: '',
+                answer: '',
+                expiresAt: saved?.expiresAt ?? this.now() + this.KICK_TIMEOUT_MS,
+                processing: false,
+                attempts: saved?.attempts ?? 0,
+                channelId: '',
+                mainMsgId: '',
+                warningMsgId: null,
+                timeouts: [],
+            };
+            // Never leave an unmarked manual reservation for the automatic recovery worker.
+            if (actor) saveVerification(key, state);
+            if (!saved) await member.roles.add(this.SUSPECT_ROLE_ID);
             client.logger.info('Assigned suspect role for verification', {
                 userId: member.id,
                 userTag: member.user.tag,
@@ -120,19 +143,7 @@ export class VerificationService {
             const channel = await this.createVerificationChannel(guild, member, client);
             if (!channel) return;
 
-            const state: VerificationState = {
-                guildId: guild.id,
-                membership: key,
-                challengeId: '',
-                answer: '',
-                expiresAt: saved?.expiresAt ?? this.now() + this.KICK_TIMEOUT_MS,
-                processing: false,
-                attempts: saved?.attempts ?? 0,
-                channelId: channel.id,
-                mainMsgId: '',
-                warningMsgId: null as string | null,
-                timeouts: [] as NodeJS.Timeout[],
-            };
+            state.channelId = channel.id;
 
             const payload = await this.generateChallengePayload(
                 member.id,
@@ -144,6 +155,7 @@ export class VerificationService {
             saveVerification(key, state);
             this.setupTimers(state, member, channel, client);
             this.state.set(member.id, state);
+            return true;
         } catch (error) {
             client.logger.error('Failed to start verification trap flow', {
                 userId: member.id,
@@ -324,6 +336,71 @@ export class VerificationService {
         }
     }
 
+    private async kickIfAuthorized(
+        member: GuildMember,
+        state: VerificationState,
+        client: DiscordBot,
+        reason: string,
+    ): Promise<boolean> {
+        const key = state.membership;
+        if (!key || membershipKey(member) !== key || !member.roles.cache.has(this.SUSPECT_ROLE_ID))
+            return false;
+        const manual = state.manual;
+        const actor = manual
+            ? await member.guild.members
+                  .fetch({ user: manual.actorId, force: true })
+                  .catch((error: unknown) => {
+                      if (
+                          error &&
+                          typeof error === 'object' &&
+                          'code' in error &&
+                          error.code === 10007
+                      )
+                          return null;
+                      throw error;
+                  })
+            : null;
+        // A timer in the other process can outlive an earlier challenge for this membership.
+        const record = readVerification(key);
+        if (record?.status !== 'pending' || !record.challenge) return false;
+        const latest: VerificationState = JSON.parse(record.challenge);
+        if (
+            latest.channelId !== state.channelId ||
+            latest.expiresAt !== state.expiresAt ||
+            latest.manual?.actorId !== manual?.actorId ||
+            latest.manual?.joinedTimestamp !== manual?.joinedTimestamp
+        )
+            return false;
+        if (manual === undefined || latest.manual === undefined) {
+            client.logger.warn('Legacy verification requires manual review', { userId: member.id });
+            await this.sendLog(
+                member.guild,
+                `⚠️ Verificación anterior sin autor: revisar <@${member.id}>. No se expulsó al miembro.`,
+                client,
+            );
+            return false;
+        }
+        if (
+            manual &&
+            (!actor ||
+                actor.joinedTimestamp !== manual.joinedTimestamp ||
+                !canChallenge(actor, member))
+        ) {
+            // This session was started only after ruling out an existing restriction.
+            await member.roles.remove(this.SUSPECT_ROLE_ID);
+            saveVerification(key, undefined, true);
+            await this.sendLog(
+                member.guild,
+                `⚠️ Verificación manual cancelada por cambio de permisos: <@${member.id}>.`,
+                client,
+            );
+            return false;
+        }
+        await member.kick(reason);
+        discardVerification(key);
+        return true;
+    }
+
     private async handleFailure(
         interaction: ModalSubmitInteraction<'cached'>,
         userState: VerificationState,
@@ -350,10 +427,9 @@ export class VerificationService {
 
         if (userState.attempts >= this.MAX_ATTEMPTS) {
             try {
-                if (interaction.member && 'kick' in interaction.member) {
-                    await interaction.member.kick('Falló 3 veces.');
-                    if (userState.membership) discardVerification(userState.membership);
-                }
+                const member = await interaction.guild.members.fetch({ user: userId, force: true });
+                if (!(await this.kickIfAuthorized(member, userState, client, 'Falló 3 veces.')))
+                    return;
                 await this.sendLog(
                     interaction.guild,
                     `🚫 **Expulsado (Intentos):** <@${userId}> falló 3 veces.`,
@@ -575,8 +651,15 @@ export class VerificationService {
                     membershipKey(currentMember) === state.membership &&
                     currentMember.roles.cache.has(this.SUSPECT_ROLE_ID)
                 ) {
-                    await currentMember.kick('Tiempo agotado.');
-                    if (state.membership) discardVerification(state.membership);
+                    if (
+                        !(await this.kickIfAuthorized(
+                            currentMember,
+                            state,
+                            client,
+                            'Tiempo agotado.',
+                        ))
+                    )
+                        return;
                     await this.sendLog(
                         member.guild,
                         `💀 **Expulsado (Timeout):** <@${member.id}>`,

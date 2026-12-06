@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import type { GuildMember } from 'discord.js';
 import db, { sqlite } from '../../../database/db.js';
 import { verificationCheckpoint, verificationJournal } from '../../../database/schema.js';
@@ -36,6 +36,7 @@ export function saveVerification(key: string, state?: VerificationState, complet
     const challenge = state
         ? JSON.stringify({
               guildId: state.guildId,
+              manual: state.manual,
               channelId: state.channelId,
               mainMsgId: state.mainMsgId,
               challengeId: state.challengeId,
@@ -77,24 +78,25 @@ export function reserveVerification(key: string) {
     );
 }
 
+// A manual reservation stores the actor before adding the role or creating a channel.
+const unstarted = and(
+    eq(verificationJournal.status, 'pending'),
+    or(
+        isNull(verificationJournal.challenge),
+        sql`json_extract(${verificationJournal.challenge}, '$.channelId') = ''`,
+    ),
+);
+
 export function unstartedMemberships() {
     return db
         .select({ key: verificationJournal.membership })
         .from(verificationJournal)
-        .where(
-            and(eq(verificationJournal.status, 'pending'), isNull(verificationJournal.challenge)),
-        )
+        .where(unstarted)
         .all();
 }
 export function forgetUnstarted(key: string) {
     db.delete(verificationJournal)
-        .where(
-            and(
-                eq(verificationJournal.membership, key),
-                eq(verificationJournal.status, 'pending'),
-                isNull(verificationJournal.challenge),
-            ),
-        )
+        .where(and(eq(verificationJournal.membership, key), unstarted))
         .run();
 }
 

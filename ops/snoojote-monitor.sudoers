@@ -1,0 +1,2 @@
+# The empty argument string forbids passing options or filenames to the checker.
+snoojote-monitor ALL=(snoojote) NOPASSWD: /usr/local/lib/snoojote/security-check ""

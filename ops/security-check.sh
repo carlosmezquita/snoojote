@@ -17,9 +17,17 @@ expect systemctl is-enabled --quiet apt-daily-upgrade.timer
 for file in /opt/snoojote/.env /opt/snoojote/config/bot.config.json; do
     [[ "$(stat -c '%U:%a' "$file")" == snoojote:600 ]] || attention 'Runtime configuration permissions changed'
 done
-for file in /usr/local/lib/snoojote/deploy-gateway /usr/local/lib/snoojote/security-check /etc/ssh/authorized_keys/snoojote /etc/ssh/sshd_config.d/80-snoojote.conf /etc/sudoers.d; do
+for file in /usr/local/lib/snoojote/{bun,deploy-gateway,deploy,build-release,monitor-gateway,security-check} \
+    /etc/systemd/system/snoojote-{build,register}.service \
+    /etc/ssh/authorized_keys/{snoojote,snoojote-monitor} \
+    /etc/ssh/sshd_config.d/80-snoojote.conf /etc/sudoers.d; do
     [[ "$(stat -c %U "$file")" == root ]] || attention 'Security infrastructure ownership changed'
     [[ ! -w "$file" ]] || attention 'Deployment account can edit security infrastructure'
+done
+[[ "$(systemctl show snoojote-build -p User --value)" == snoojote-build ]] || attention 'Unexpected build account'
+for unit in snoojote-build snoojote-register; do
+    [[ "$(systemctl show "$unit" -p NoNewPrivileges --value)" == yes ]] || attention 'Deployment sandbox privilege restriction changed'
+    [[ "$(systemctl show "$unit" -p ProtectSystem --value)" == strict ]] || attention 'Deployment sandbox filesystem restriction changed'
 done
 if sudo -n /usr/bin/true >/dev/null 2>&1; then attention 'Deployment account has excessive sudo access'; fi
 [[ -z "$(id -nG | tr ' ' '\n' | grep -E '^(sudo|adm|lxd|docker)$' || true)" ]] || attention 'Deployment account belongs to an administrative group'

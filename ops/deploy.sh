@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Invoked by deploy-gateway.sh, with its server-side lock held.
+# Installed root-owned outside the checkout. Called under the gateway lock.
 set -Eeuo pipefail
 umask 077
-export PATH="$HOME/.bun/bin:$PATH"
+export PATH=/usr/bin:/bin
 cd /opt/snoojote
 sha=${1:?Expected a commit SHA}
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
@@ -13,7 +13,6 @@ previous=$(git rev-parse HEAD)
 }
 git merge-base --is-ancestor "$previous" "$sha"
 [[ -f .env && -f config/bot.config.json && -f data/database.sqlite ]]
-command -v bun >/dev/null
 command -v sqlite3 >/dev/null
 sudo -n systemctl is-active --quiet snoojote
 
@@ -37,8 +36,12 @@ fi
 
 # Stage on the checkout filesystem so dependency directories can switch by rename.
 # Keep the service working directory and all ignored production state in place.
+exchange=/var/lib/snoojote-build
+input=$exchange/input
+output=$exchange/output
 stage=$(mktemp -d .git/snoojote-release.XXXXXXXX)
 cleanup() {
+    rm -f -- "$input/source.tar" "$input/request"
     if [[ -e "$stage/previous-modules" ]]; then
         echo "Retained rollback dependencies at $stage/previous-modules"
     else
@@ -46,11 +49,30 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-mkdir "$stage/release"
-git archive "$sha" | tar -x -C "$stage/release"
-(cd "$stage/release" && bun install --frozen-lockfile)
-[[ -d "$stage/release/node_modules" && -d node_modules ]]
-(cd "$stage/release" && bun test ./test/captchaRendering.test.ts)
+# Check both host-installed units and permissions while the old release is live.
+for unit in snoojote-build.service snoojote-register.service; do
+    [[ "$(systemctl show "$unit" -p LoadState --value)" == loaded ]]
+    sudo -n -l /usr/bin/systemctl start "$unit" >/dev/null
+done
+[[ -d "$input" && -d "$output" && -d node_modules ]]
+request="$sha ${stage##*/}"
+git archive --format=tar "$sha" > "$input/source.tar"
+printf '%s\n' "$request" > "$input/request"
+chmod 640 "$input/source.tar" "$input/request"
+sudo -n /usr/bin/systemctl start snoojote-build.service
+[[ -f "$output/ready" && ! -L "$output/ready" && "$(cat "$output/ready")" == "$request" ]]
+[[ -d "$output/node_modules" && ! -L "$output/node_modules" ]]
+# The dedicated builder has exited. Copy without following links or retaining
+# builder ownership, hardlinks or writable access to the installed tree.
+find "$output/node_modules" ! -type d ! -type f ! -type l -print -quit > "$stage/special"
+[[ ! -s "$stage/special" ]]
+cp -RP -- "$output/node_modules" "$stage/node_modules"
+modules=$(realpath "$stage/node_modules")
+find "$modules" -type l -print0 > "$stage/links"
+while IFS= read -r -d '' link; do
+    [[ "$(readlink "$link")" != /* && "$(realpath -e "$link")" == "$modules/"* ]]
+done < "$stage/links"
+[[ -s "$stage/node_modules/canvas/build/Release/canvas.node" ]]
 
 wait_ready() {
     local offset=$1
@@ -157,12 +179,12 @@ sudo -n systemctl stop snoojote
 # Preserve ignored runtime files and untracked server backups; never git clean/reset.
 git checkout --detach "$sha"
 mv node_modules "$stage/previous-modules"
-mv "$stage/release/node_modules" node_modules
+mv "$stage/node_modules" node_modules
 offset=$(log_offset)
 sudo -n systemctl start snoojote
 wait_ready "$offset"
 # Register the commands shipped in this revision after confirming Discord login.
-bun run deploy
+sudo -n /usr/bin/systemctl start snoojote-register.service
 trap - ERR HUP INT TERM
 rm -rf -- "$stage/previous-modules"
 # Primary is serving. Do not take it offline to roll back a failed standby rotation.

@@ -5,11 +5,19 @@ source_dir=$(cd "$(dirname "$0")" && pwd)
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
 trap 'cat "$fixture/output"; cat "$fixture/calls"; echo "FAIL: ${SCENARIO:-setup} at line $LINENO"' ERR
-mkdir -p "$fixture/bin" "$fixture/app" "$fixture/home"
+mkdir -p "$fixture/bin" "$fixture/app" "$fixture/home" "$fixture/exchange/input" "$fixture/exchange/output" "$fixture/tmp"
 export PATH="$fixture/bin:$PATH" HOME="$fixture/home" FIXTURE="$fixture"
 export OLD_SHA=1111111111111111111111111111111111111111
 export NEW_SHA=2222222222222222222222222222222222222222
-sed "s|cd /opt/snoojote|cd $fixture/app|" "$source_dir/deploy.sh" > "$fixture/deploy.sh"
+export TMPDIR="$fixture/tmp"
+for script in deploy build-release; do
+    sed -e "s|cd /opt/snoojote|cd $fixture/app|" \
+        -e "s|/var/lib/snoojote-build|$fixture/exchange|g" \
+        -e "s|/usr/local/lib/snoojote/bun|$fixture/bin/bun|g" \
+        -e "s|/usr/bin/node-gyp|$fixture/bin/node-gyp|g" \
+        -e "s|export PATH=/usr/bin:/bin|export PATH=$fixture/bin:/usr/bin:/bin|" \
+        "$source_dir/$script.sh" > "$fixture/$script.sh"
+done
 cat > "$fixture/bin/mock" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
@@ -21,11 +29,36 @@ case "$name" in
             rev-parse) cat "$FIXTURE/revision" ;;
             status) [[ ${SCENARIO:-} != dirty ]] || echo ' M src/index.ts' ;;
             archive) tar -cf - --files-from /dev/null ;;
+            get-tar-commit-id)
+                if [[ "$SCENARIO" == wrong_sha ]]; then echo "$OLD_SHA"; else echo "$NEW_SHA"; fi ;;
             diff) if [[ "$*" == *"exclude"* ]]; then [[ "$SCENARIO" == docs ]]; exit; fi
                 [[ ${SCENARIO:-} != schema ]] ;;
             checkout) echo "$3" > "$FIXTURE/revision" ;;
         esac ;;
+    systemctl)
+        [[ "$*" == 'show snoojote-'*'.service -p LoadState --value' ]]
+        if [[ "$SCENARIO" == missing_unit ]]; then echo not-found; else echo loaded; fi ;;
     sudo)
+        if [[ "$2" == -l ]]; then
+            [[ "$3 $4" == '/usr/bin/systemctl start' && "$5" =~ ^snoojote-(build|register)\.service$ ]]
+            [[ "$SCENARIO" != missing_sudo ]]
+            exit
+        fi
+        if [[ "$2" == /usr/bin/systemctl ]]; then
+            [[ "$3" == start && "$#" == 4 ]]
+            case "$4" in
+                snoojote-build.service)
+                    [[ "$(cat "$FIXTURE/service")" == running ]]
+                    bash "$FIXTURE/build-release.sh"
+                    if [[ "$SCENARIO" == stale ]]; then echo "$NEW_SHA snoojote-release.00000000" > "$FIXTURE/exchange/output/ready"; fi
+                    if [[ "$SCENARIO" == bad_output ]]; then ln -s /etc/passwd "$FIXTURE/exchange/output/node_modules/escape"; fi ;;
+                snoojote-register.service)
+                    [[ "$(cat "$FIXTURE/revision")" == "$NEW_SHA" && -f "$FIXTURE/app/node_modules/prepared" ]]
+                    [[ "$SCENARIO" != commands ]] ;;
+                *) exit 1 ;;
+            esac
+            exit
+        fi
         case "$3" in
             stop) echo stopped > "$FIXTURE/service" ;;
             start)
@@ -35,18 +68,32 @@ case "$name" in
                 fi ;;
             is-active) [[ $(cat "$FIXTURE/service") == running ]] ;;
         esac ;;
+    node-gyp)
+        [[ "$PWD" == */release/node_modules/canvas ]]
+        if [[ "$*" == 'configure --nodedir=/usr' ]]; then
+            mkdir -p build
+            echo 'LIBS := -lnode -lcairo' > build/canvas.target.mk
+            exit 0
+        fi
+        [[ "$*" == 'build --nodedir=/usr --jobs=1' ]]
+        grep -Fxq 'LIBS :=  -lcairo' build/canvas.target.mk
+        [[ "$SCENARIO" != native ]]
+        mkdir -p build/Release
+        echo binary > build/Release/canvas.node ;;
     bun)
         if [[ "$1" == install ]]; then
             [[ "$(cat "$FIXTURE/service")" == running && "$PWD" == */release ]]
+            [[ "$*" == 'install --frozen-lockfile --ignore-scripts' ]]
             [[ "$SCENARIO" != install ]] || exit 1
-            mkdir node_modules
+            mkdir -p node_modules/canvas
             touch node_modules/prepared
+            if [[ "$SCENARIO" == escape ]]; then ln -s /etc/passwd node_modules/escape; fi
         fi
         if [[ "$1" == test ]]; then
             [[ "$(cat "$FIXTURE/service")" == running && "$PWD" == */release ]]
             [[ "$SCENARIO" != captcha ]] || exit 1
         fi
-        if [[ ${SCENARIO:-} == commands && "$1" == run ]]; then exit 1; fi ;;
+        [[ "$1" == test || "$1" == install ]] ;;
     sqlite3)
         if [[ "$1" == -cmd ]]; then
             if [[ "$4" == SELECT* ]]; then
@@ -68,9 +115,9 @@ case "$name" in
 esac
 MOCK
 chmod +x "$fixture/bin/mock"
-for command in git sudo bun sqlite3 sleep; do ln -s mock "$fixture/bin/$command"; done
+for command in git sudo systemctl bun node-gyp sqlite3 sleep; do ln -s mock "$fixture/bin/$command"; done
 
-for scenario in success docs dirty schema install captcha startup commands guard_offline guard_success guard_startup guard_drain; do
+for scenario in success docs dirty schema missing_unit missing_sudo wrong_sha install native captcha escape bad_output stale startup commands guard_offline guard_success guard_startup guard_drain; do
     export SCENARIO=$scenario
     mkdir -p "$fixture/app/.git" "$fixture/app/config" "$fixture/app/data" "$fixture/app/logs"
     mkdir -p "$fixture/app/node_modules"
@@ -90,19 +137,21 @@ for scenario in success docs dirty schema install captcha startup commands guard
     bash "$fixture/deploy.sh" "$NEW_SHA" > "$fixture/output" 2>&1 || result=$?
     if [[ "$scenario" == docs ]]; then
         [[ "$result" == 0 && $(cat "$fixture/revision") == "$NEW_SHA" ]]
-        if grep -Eq 'systemctl stop|bun install|bun run deploy' "$fixture/calls"; then exit 1; fi
+        if grep -Eq 'systemctl stop|bun install|snoojote-register.service' "$fixture/calls"; then exit 1; fi
     elif [[ "$scenario" == guard_startup ]]; then
         [[ "$result" != 0 && $(cat "$fixture/revision") == "$NEW_SHA" ]]
         grep -q 'Primary remains online' "$fixture/output"
         [[ $(grep -c 'systemctl stop' "$fixture/calls") == 1 ]]
     elif [[ "$scenario" == success || "$scenario" == guard_success ]]; then
         [[ -f "$fixture/app/node_modules/prepared" && ! -e "$fixture/app/node_modules/original" ]]
+        grep -Fxq 'sudo -n /usr/bin/systemctl start snoojote-register.service' "$fixture/calls"
+        grep -Fxq 'node-gyp build --nodedir=/usr --jobs=1' "$fixture/calls"
         [[ "$result" == 0 && $(cat "$fixture/revision") == "$NEW_SHA" ]]
         grep -q "Deployed $NEW_SHA" "$fixture/output"
     else
         [[ "$result" != 0 && $(cat "$fixture/revision") == "$OLD_SHA" ]]
         [[ -f "$fixture/app/node_modules/original" && ! -e "$fixture/app/node_modules/prepared" ]]
-        if [[ "$scenario" == dirty || "$scenario" == schema || "$scenario" == install || "$scenario" == captcha || "$scenario" == guard_offline || "$scenario" == guard_drain ]]; then
+        if [[ "$scenario" != startup && "$scenario" != commands ]]; then
             if grep -q 'systemctl stop' "$fixture/calls"; then exit 1; fi
             if [[ "$scenario" == captcha ]]; then
                 grep -Fxq 'bun test ./test/captchaRendering.test.ts' "$fixture/calls"
@@ -112,6 +161,7 @@ for scenario in success docs dirty schema install captcha startup commands guard
         fi
     fi
     [[ $(cat "$fixture/service") == running ]]
+    [[ ! -e "$fixture/exchange/input/request" && ! -e "$fixture/exchange/input/source.tar" ]]
     echo "PASS: $scenario"
 done
 [[ -z "$(find "$HOME/snoojote-backups" -type f ! -perm 600 -print)" ]]
@@ -119,7 +169,7 @@ echo 'PASS: database backups are owner-only'
 
 # Invalid SSH input must fail before fetching or evaluating any repository code.
 sed "s|cd /opt/snoojote|cd $fixture/app|" "$source_dir/deploy-gateway.sh" > "$fixture/gateway.sh"
-for input in '' main "$NEW_SHA;id" "$NEW_SHA extra" 'security-check;id' 'security-check extra'; do
+for input in '' main "$NEW_SHA;id" "$NEW_SHA extra" 'security-check' 'security-check;id' 'security-check extra'; do
     : > "$fixture/calls"
     result=0
     SSH_ORIGINAL_COMMAND="$input" bash "$fixture/gateway.sh" > "$fixture/output" 2>&1 || result=$?
@@ -128,3 +178,9 @@ for input in '' main "$NEW_SHA;id" "$NEW_SHA extra" 'security-check;id' 'securit
     ! grep -q '^git ' "$fixture/calls"
 done
 echo 'PASS: SSH gateway rejects branch names and shell injection'
+sed "s|exec /usr/bin/sudo .*|echo check-only|" "$source_dir/monitor-gateway.sh" > "$fixture/monitor.sh"
+for input in '' main "$NEW_SHA" 'security-check;id' 'security-check extra'; do
+    if SSH_ORIGINAL_COMMAND="$input" bash "$fixture/monitor.sh"; then exit 1; fi
+done
+[[ $(SSH_ORIGINAL_COMMAND=security-check bash "$fixture/monitor.sh") == check-only ]]
+echo 'PASS: monitoring accepts only the status check'
