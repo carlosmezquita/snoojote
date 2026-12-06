@@ -111,12 +111,36 @@ export function pendingKeysFor(ids: string[], after = '', limit = -1) {
 export function forgetDeparted(key: string, challenge: string | null, userId: string) {
     // Both gateway processes can receive the same removal. Fence the REST
     // result against a completed answer, a replacement challenge or active work.
-    sqlite.run(
-        `DELETE FROM verification_journal
+    return (
+        sqlite.run(
+            `DELETE FROM verification_journal
          WHERE membership=? AND status='pending' AND challenge IS ?
            AND NOT EXISTS (SELECT 1 FROM gateway_work WHERE resource=? AND finished=0)`,
-        [key, challenge, 'verify:' + userId],
+            [key, challenge, 'verify:' + userId],
+        ).changes === 1
     );
+}
+
+export function channelInUse(channelId: string) {
+    return !!sqlite
+        .query(
+            `SELECT 1 FROM verification_journal WHERE status='pending'
+         AND json_extract(challenge, '$.channelId')=? LIMIT 1`,
+        )
+        .get(channelId);
+}
+
+// A leave can finish while Discord is creating the channel or sending the CAPTCHA.
+// Never upsert a removed reservation or overwrite another process's challenge.
+export function publishChallenge(key: string, reserved: string | null, state: VerificationState) {
+    return sqlite
+        .transaction(() => {
+            const row = readVerification(key);
+            if (row?.status !== 'pending' || row.challenge !== reserved) return false;
+            saveVerification(key, state);
+            return true;
+        })
+        .immediate();
 }
 
 export function claimAnswer(membership: string, id: string) {
