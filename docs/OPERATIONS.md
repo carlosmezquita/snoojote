@@ -323,11 +323,43 @@ For a legacy bot cutover, preserve its config, storage, transcripts, secrets and
 - Logs rotate by size. Control verbosity and retention with `LOG_LEVEL`, `LOG_MAX_FILE_SIZE_BYTES`,
   and `LOG_MAX_FILES`. Bot/API secrets are redacted from formatted logs.
 
+### Shared limits and cleanup
+
+Both gateway processes share SQLite admission records. The default
+`tickets.maxCreationsPerHour` allows five creation attempts per requester and
+guild in a rolling hour. Closing or deleting a ticket and rolling back an
+unsuccessful Discord call do not refund an attempt. Requests rejected at the
+open-ticket limit do not consume another attempt.
+
+`ai.dailyRequests` defaults to 100 across both processes and resets at midnight
+UTC. A value of zero pauses new requests. The budget counts admissions, including
+failed requests, and leaves provider billing settings unchanged. Masked Markdown
+links in model replies display their destination. Logs omit invite codes, raw
+exception text, stack traces and arbitrary metadata. Use the event label,
+allowed counters, error code and HTTP status to investigate failures.
+
+Finished gateway requests and reward receipts expire in bounded batches every
+five minutes. Inputs older than seven days are rejected before claiming work.
+Receipts cover the entire replay window plus clock skew, and rewards also retain
+the configured cooldown. Unfinished gateway work is never pruned by age.
+
+Privacy changes queue a fresh check of published starboard entries. Revoking
+public access retracts affected posts. Temporary Discord failures retry. Failed
+CAPTCHA setup and transient member lookup failures retry without restarting.
+
+The root-owned security check verifies effective sandbox settings, restart
+policy and stability on both active services. The standby heartbeat must be
+less than 12 seconds old and match the deployed code, allowing documentation-only
+updates. Reinstall the reviewed `ops/security-check.sh` at
+`/usr/local/lib/snoojote/security-check` as root with mode 0755 when it changes.
+The monitoring workflow reports the negotiated SSH algorithm only. Keep strict
+host key checks and verify client compatibility before restricting algorithms.
+
 ### Link-spam moderation during deployments
 
 The main bot and the independently supervised `snoojote-link-guard.service` share migration 0014. The guard also observes member joins and channel creation in the configured guild. It journals eligible joins, assigns the suspect role and repairs new channel denies. The primary normally creates automatic CAPTCHA challenges and drains pending joins every 30 seconds. Both listeners can answer CAPTCHA interactions from the verification journal. The standby loads the same command and component handlers; periodic content schedulers run on the primary. Both receivers check the same exemptions and URL allowlist. SQLite records one decision per Discord message ID and counts eligible messages in a fixed 60-second member/guild window. The fourth message owns the ban for that window. The guard normally gives the main process 750 ms to perform the recorded actions, then checks the shared journal.
 
-Each deletion, ban, DM and alert is claimed separately. Recovery can repeat an idempotent deletion and checks Discord for an ambiguous ban. An absent ambiguous ban or an unissued ban older than five minutes requires moderator review. Inspect `SELECT message_id,guild_id,user_id FROM link_spam_events WHERE done=2` and the moderation logs before acting. A claimed DM or audit message may be lost if a sender crashes; recovery never blindly resends it. Finished IDs expire after seven days and events older than that are ignored. The journal stores IDs and counts without message bodies.
+Each deletion, ban, DM and alert is claimed separately. Recovery can repeat an idempotent deletion and checks Discord for an ambiguous ban. An absent ambiguous ban or an unissued ban older than five minutes requires moderator review. Inspect `SELECT message_id,guild_id,user_id FROM link_spam_events WHERE done=2` and the moderation logs before acting. A claimed DM or audit message may be lost if a sender crashes; recovery never blindly resends it. Both gateways check content edits using the Discord edit time and keep one decision per message ID. All link receipts expire after seven days, including unresolved cases. Review those cases before expiry. Late replays outside the window are ignored. The journal stores IDs and counts without message bodies.
 
 Install the reviewed unit from `ops/snoojote-link-guard.service` as a system unit after migrating SQLite. For observation, set `LINK_GUARD_MODE=shadow` in a systemd drop-in. Shadow mode compares message counts after a full window of warm-up and sends no moderation requests. Remove the override to enable enforcement, restart the guard, and verify a fresh `data/link-guard.ready` and the `Link guard ready` entry in its journal. As the deploy account, write the deployed SHA to `.git/snoojote-link-guard-ref` and create `.git/snoojote-link-guard-enabled` only once the enforcing guard is ready.
 
@@ -361,7 +393,8 @@ outcomes, not response samples. `per-staff-capacity-v3` corrects response eligib
 other pending ticket creations in the unanswered queue. It retains the v2 heuristic, which is not
 a validated service-level promise or a calibrated prediction interval.
 
-`bun run tickets:export-wait > wait-observations.csv` exports raw UTC timestamps, correctly scaled
+`bun run tickets:export-wait` writes a new CSV under the ignored, owner-only
+`exports/` directory and prints its path. It exports raw UTC timestamps, correctly scaled
 millisecond durations, outcome provenance, and all saved forecasts, including tickets without a
 forecast. Keep this operational export private. Legacy outcomes use available timestamps only;
 a deleted status or unknown user does not establish when or why someone left. New outcome fields

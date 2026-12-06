@@ -1,4 +1,4 @@
-import { isWorking } from '../../../core/restartDispatch.js';
+import { isWorking, receiver } from '../../../core/restartDispatch.js';
 import {
     ActionRowBuilder,
     AttachmentBuilder,
@@ -12,7 +12,7 @@ import {
     OverwriteType,
 } from 'discord.js';
 import { and, count, eq, inArray, isNull, or } from 'drizzle-orm';
-import db from '../../../database/db.js';
+import db, { sqlite } from '../../../database/db.js';
 import { tickets } from '../../../database/schema.js';
 import { config } from '../../../config.js';
 import { createEmbed, Colors } from '../../../shared/utils/embeds.js';
@@ -57,6 +57,12 @@ type ResponseTimes = Pick<
     | 'recordEstimateSnapshot'
 >;
 
+export class TicketRateLimitError extends Error {
+    constructor() {
+        super('Has alcanzado el límite de creación de tickets por hora. Inténtalo más tarde.');
+    }
+}
+
 export class TicketService {
     private readonly creating = new Set<number>();
     constructor(
@@ -83,31 +89,49 @@ export class TicketService {
         screenshots: readonly TicketAttachment[],
     ): Promise<TextChannel | null> {
         // Reserve synchronously in SQLite before the first Discord request.
-        const reservation = db.transaction((tx) => {
-            const existing = tx
-                .select({ value: count() })
-                .from(tickets)
-                .where(
-                    and(
-                        eq(tickets.userId, user.id),
-                        inArray(tickets.status, ['open', 'creating', 'creation_failed']),
-                    ),
-                )
-                .get();
-            if ((existing?.value ?? 0) >= config.tickets.maxOpenPerUser) return null;
-            return tx
-                .insert(tickets)
-                .values({
-                    channelId: `pending:${randomUUID()}`,
-                    guildId: guild.id,
-                    userId: user.id,
-                    requesterMembershipSince: guild.members?.cache?.get(user.id)?.joinedTimestamp,
-                    optionId: option.id,
-                    status: 'creating',
-                })
-                .returning()
-                .get();
-        });
+        const reservation = db.transaction(
+            (tx) => {
+                const existing = tx
+                    .select({ value: count() })
+                    .from(tickets)
+                    .where(
+                        and(
+                            eq(tickets.userId, user.id),
+                            inArray(tickets.status, ['open', 'creating', 'creation_failed']),
+                        ),
+                    )
+                    .get();
+                if ((existing?.value ?? 0) >= config.tickets.maxOpenPerUser) return null;
+                // Keep the attempt even if Discord fails and rollback removes the ticket.
+                const now = Date.now();
+                const resource = 'ticket-attempt:' + guild.id + ':' + user.id;
+                const attempts = sqlite
+                    .query<{ n: number }, [string, number]>(
+                        'SELECT count(*) AS n FROM gateway_work WHERE resource=? AND started>?',
+                    )
+                    .get(resource, now - 3_600_000)!;
+                if (attempts.n >= config.tickets.maxCreationsPerHour)
+                    throw new TicketRateLimitError();
+                sqlite.run(
+                    'INSERT INTO gateway_work(key,owner,resource,started,finished) VALUES(?,?,?,?,1)',
+                    ['ticket-attempt:' + randomUUID(), receiver, resource, now],
+                );
+                return tx
+                    .insert(tickets)
+                    .values({
+                        channelId: `pending:${randomUUID()}`,
+                        guildId: guild.id,
+                        userId: user.id,
+                        requesterMembershipSince: guild.members?.cache?.get(user.id)
+                            ?.joinedTimestamp,
+                        optionId: option.id,
+                        status: 'creating',
+                    })
+                    .returning()
+                    .get();
+            },
+            { behavior: 'immediate' },
+        );
         if (!reservation) return null;
         this.creating.add(reservation.id);
         let channel: TextChannel | undefined;
@@ -331,23 +355,30 @@ export class TicketService {
         return { success: true, message: 'Ticket liberado.' };
     }
 
-    async addUser(channel: TextChannel, user: User, actor: User): Promise<void> {
+    private async setParticipant(channel: TextChannel, user: User, allow: boolean) {
         await this.requireTicket(channel);
-        await channel.permissionOverwrites.edit(user.id, {
-            ViewChannel: true,
-            SendMessages: true,
-            AttachFiles: true,
-        });
+        const current = await channel.fetch(true);
+        const existing = current.permissionOverwrites.cache.get(user.id);
+        if (existing && existing.type !== OverwriteType.Member)
+            throw new Error('Conflicting ticket role overwrite');
+        await current.permissionOverwrites.edit(
+            user.id,
+            {
+                ViewChannel: allow,
+                SendMessages: allow,
+                AttachFiles: allow,
+            },
+            { type: OverwriteType.Member },
+        );
+    }
+
+    async addUser(channel: TextChannel, user: User, actor: User): Promise<void> {
+        await this.setParticipant(channel, user, true);
         await channel.send(`➕ ${actor.toString()} añadió a ${user.toString()} al ticket.`);
     }
 
     async removeUser(channel: TextChannel, user: User, actor: User): Promise<void> {
-        await this.requireTicket(channel);
-        await channel.permissionOverwrites.edit(user.id, {
-            ViewChannel: false,
-            SendMessages: false,
-            AttachFiles: false,
-        });
+        await this.setParticipant(channel, user, false);
         await channel.send(`➖ ${actor.toString()} retiró a ${user.toString()} del ticket.`);
     }
 

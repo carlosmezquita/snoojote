@@ -37,7 +37,7 @@ export const execute = async (interaction: ChatInputCommandInteraction, client: 
                 : 'No question sent; it may already be posted or require attention in the logs.',
         );
     } catch (error) {
-        client.logger.error(`Error triggering daily question: ${error}`);
+        client.logger.error('Error triggering daily question', { error });
         await interaction.editReply('Failed to trigger daily question.');
     }
 };

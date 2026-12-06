@@ -49,6 +49,7 @@ const botConfigSchema = z.object({
     }),
     tickets: z.object({
         maxOpenPerUser: z.number().int().positive(),
+        maxCreationsPerHour: z.number().int().min(1).max(1000).default(5),
     }),
     streaks: z.object({
         channelIds: z.array(z.string().min(1)).min(1),
@@ -61,6 +62,7 @@ const botConfigSchema = z.object({
         systemPrompt: z.string().min(1),
         cooldownSeconds: z.number().int().min(5).max(3600).default(30),
         maxConcurrent: z.number().int().min(1).max(10).default(2),
+        dailyRequests: z.number().int().min(0).max(100000).default(100),
         timeoutMs: z.number().int().min(1000).max(60_000).default(15_000),
         contextCharacters: z.number().int().min(2000).max(32_000).default(12_000),
     }),

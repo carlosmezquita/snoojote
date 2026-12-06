@@ -5,6 +5,7 @@ import quests, { QuestType } from '../services/questService.js';
 import streaks from '../../streaks/services/StreakService.js';
 import { matchesStreakTrigger } from '../../streaks/services/streakTrigger.js';
 import { config } from '../../../config.js';
+import { acceptsMessageTime } from '../services/messageReceipts.js';
 
 export function applyMessage(message: Message) {
     const content = message.content.trim();
@@ -15,10 +16,14 @@ export function applyMessage(message: Message) {
     const guild = message.guildId;
     const user = message.author.id;
     const date = message.createdAt;
+    if (!(date instanceof Date)) return;
     const time = date.getTime();
     const reward = config.economy.messageRewards;
     return sqlite
         .transaction(() => {
+            // Check after obtaining the write lock, in the same transaction as
+            // claiming the ID, awarding points, advancing quests and checking in.
+            if (!acceptsMessageTime(time)) return;
             const receipt = sqlite.run(
                 'INSERT INTO message_reward_receipts(message_id,guild_id,user_id,sent_at,reward_eligible) VALUES(?,?,?,?,0) ON CONFLICT(message_id) DO NOTHING',
                 [message.id, guild, user, time],

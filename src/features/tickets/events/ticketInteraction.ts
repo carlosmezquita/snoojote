@@ -10,7 +10,7 @@ import {
 } from 'discord.js';
 import { type DiscordBot } from '../../../core/client.js';
 import { config } from '../../../config.js';
-import ticketService from '../services/ticketService.js';
+import ticketService, { TicketRateLimitError } from '../services/ticketService.js';
 import { ticketOptions } from '../config/options/index.js';
 import { isTicketStaff } from '../utils/ticketStaff.js';
 import { readTicketModal } from '../services/ticketModal.js';
@@ -177,6 +177,10 @@ export const execute = async (interaction: Interaction, client: DiscordBot) => {
                         );
                     }
                 } catch (error) {
+                    if (error instanceof TicketRateLimitError) {
+                        await interaction.editReply(error.message);
+                        return;
+                    }
                     client.logger.error('Ticket creation action failed', {
                         userId: interaction.user.id,
                         guildId: interaction.guildId,

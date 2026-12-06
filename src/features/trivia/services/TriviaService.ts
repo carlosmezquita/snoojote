@@ -59,7 +59,7 @@ export class TriviaService {
         this.running = true;
         try {
             if (!fs.existsSync(this.dataFile)) {
-                client.logger.error(`Daily Question Error: File not found at ${fileName}`);
+                client.logger.error('Daily Question file not found');
                 return false;
             }
 
@@ -117,10 +117,8 @@ export class TriviaService {
                     });
                     client.logger.info(`Daily question sent successfully on attempt ${attempt}`);
                     break;
-                } catch (err: any) {
-                    client.logger.error(
-                        `Attempt ${attempt} failed to send daily question: ${err.message}`,
-                    );
+                } catch (err) {
+                    client.logger.error('Daily question send failed', { attempt, error: err });
                     if (attempt < MAX_RETRIES) await sleep(this.retryDelay);
                 }
             }
@@ -137,9 +135,9 @@ export class TriviaService {
                         });
                         if (thread) await thread.leave();
                     } catch (threadErr) {
-                        client.logger.error(
-                            `Message sent, but failed to create thread: ${threadErr}`,
-                        );
+                        client.logger.error('Daily question thread creation failed', {
+                            error: threadErr,
+                        });
                     }
 
                     // -- Update Database (File) --
@@ -171,9 +169,9 @@ export class TriviaService {
                             client.logger.error('Daily Question Alert: Alerts channel not found.');
                         }
                     } catch (alertErr) {
-                        client.logger.error(
-                            `Daily Question Alert: Failed to send alert message. ${alertErr}`,
-                        );
+                        client.logger.error('Daily Question notification failed', {
+                            error: alertErr,
+                        });
                     }
                 }
 
@@ -189,7 +187,7 @@ export class TriviaService {
                 return false;
             }
         } catch (error) {
-            client.logger.error(`Daily Question System Error: ${error}`);
+            client.logger.error('Daily Question system error', { error });
             return false;
         } finally {
             this.running = false;

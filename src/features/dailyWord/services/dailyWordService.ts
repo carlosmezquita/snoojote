@@ -120,7 +120,7 @@ export class DailyWordService {
                 lastError: null,
             });
 
-            this.logger.info(`Daily Word prefetch succeeded for ${dateKey}: ${prepared.word}.`);
+            this.logger.info(`Daily Word prefetch succeeded for ${dateKey}.`);
             return { status: 'prepared' };
         }
 
@@ -174,7 +174,7 @@ export class DailyWordService {
             return null;
         }
 
-        this.logger.info(`Daily Word prepared payload loaded for ${dateKey}: ${entry.word}.`);
+        this.logger.info(`Daily Word prepared payload loaded for ${dateKey}.`);
         return {
             word: entry.word,
             definitionData: entry.definitionData,

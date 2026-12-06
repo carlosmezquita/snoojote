@@ -1,5 +1,6 @@
 import {
     type Message,
+    type Client,
     type TextChannel,
     EmbedBuilder,
     type PartialMessage,
@@ -50,6 +51,43 @@ async function findPublication(
 }
 
 export class StarboardService {
+    // Serialize retractions with sends and edits, including a publication whose
+    // response was lost before the destination ID could be persisted.
+    public static async retract(client: Client, sourceId: string, channelId: string) {
+        return updates.run(sourceId, async () => {
+            const existing = db
+                .select()
+                .from(starboardMessages)
+                .where(eq(starboardMessages.originalMessageId, sourceId))
+                .get();
+            if (!existing || existing.originalChannelId !== channelId) return;
+            const target = await client.channels.fetch(config.channels.starboard);
+            if (
+                !target ||
+                target.type !== ChannelType.GuildText ||
+                target.guildId !== config.guildId
+            )
+                throw new Error('Starboard destination unavailable for retraction');
+            await this.removePublication(target, existing);
+        });
+    }
+
+    private static async removePublication(
+        channel: TextChannel,
+        existing: typeof starboardMessages.$inferSelect,
+    ) {
+        try {
+            const post = existing.starboardMessageId
+                ? await channel.messages.fetch(existing.starboardMessageId)
+                : await findPublication(channel, existing.originalMessageId);
+            await post?.delete();
+        } catch (error) {
+            if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 10008)
+                throw error;
+        }
+        db.delete(starboardMessages).where(eq(starboardMessages.id, existing.id)).run();
+    }
+
     public static async handleReactionUpdate(
         message: Message | PartialMessage,
         counts?: Iterable<Count>,
@@ -81,19 +119,17 @@ export class StarboardService {
         )
             return;
         const source = fullMessage.channel;
-        if (source.type === ChannelType.PrivateThread) return;
         const sourceNsfw = source.isThread()
             ? source.parent?.nsfw
             : 'nsfw' in source && source.nsfw;
         // An uncached parent cannot establish a thread's age restriction safely.
-        if (source.isThread() && !source.parent) return;
         // Never copy private support/moderation messages into a public starboard.
-        if (
-            !fullMessage.channel
+        const visible =
+            source.type !== ChannelType.PrivateThread &&
+            (!source.isThread() || source.parent) &&
+            fullMessage.channel
                 .permissionsFor(fullMessage.guild.roles.everyone)
-                ?.has(PermissionFlagsBits.ViewChannel)
-        )
-            return;
+                ?.has(PermissionFlagsBits.ViewChannel);
 
         const starboardChannelId = config.channels.starboard;
         // Don't track reactions in the starboard channel itself
@@ -122,14 +158,13 @@ export class StarboardService {
             .from(starboardMessages)
             .where(eq(starboardMessages.originalMessageId, fullMessage.id));
 
+        if (!existing && (!visible || highestCount < minReactions)) return;
         const starboardChannel = (fullMessage.client.channels.cache.get(starboardChannelId) ??
             (await fullMessage.client.channels.fetch(starboardChannelId))) as TextChannel | null;
         if (!starboardChannel) throw new Error('Starboard destination unavailable');
-        if (
-            starboardChannel.guildId !== fullMessage.guildId ||
-            (sourceNsfw && !starboardChannel.nsfw)
-        ) {
-            // Silently return if channel not configured or found, or log warning
+        if (starboardChannel.guildId !== fullMessage.guildId) return;
+        if (!visible || (sourceNsfw && !starboardChannel.nsfw) || highestCount < minReactions) {
+            if (existing) await this.removePublication(starboardChannel, existing);
             return;
         }
 
@@ -203,27 +238,6 @@ export class StarboardService {
                     .run();
                 if (starboardMessage.content !== payload.content)
                     await starboardMessage.edit(payload);
-            }
-        } else {
-            // Count dropped below min
-            if (existing) {
-                if (existing.starboardMessageId) {
-                    try {
-                        const starboardMessage = await starboardChannel.messages.fetch(
-                            existing.starboardMessageId,
-                        );
-                        await starboardMessage.delete();
-                    } catch (error) {
-                        if (!(
-                            error &&
-                            typeof error === 'object' &&
-                            'code' in error &&
-                            error.code === 10008
-                        ))
-                            throw error;
-                    }
-                }
-                await db.delete(starboardMessages).where(eq(starboardMessages.id, existing.id));
             }
         }
     }

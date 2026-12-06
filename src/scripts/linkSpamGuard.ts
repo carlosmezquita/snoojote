@@ -28,6 +28,7 @@ import { config } from '../config.js';
 import { assertBotConfigReady } from '../configLoader.js';
 import { sqlite } from '../database/db.js';
 import { eligible, execute } from '../features/moderation/events/linkSpam.js';
+import { execute as moderateEdit } from '../features/moderation/events/linkSpamEdit.js';
 import { startLinkRecovery } from '../features/moderation/services/linkRecovery.js';
 import logger from '../utils/logger.js';
 
@@ -125,6 +126,12 @@ client.on(Events.ChannelCreate, (channel) => {
     if (shadow || channel.guild.id !== config.guildId) return;
     void ensureSuspectLock(channel).catch((error) =>
         logger.error('Standby suspect lock failed', { channelId: channel.id, error }),
+    );
+});
+client.on(Events.MessageUpdate, (before, updated) => {
+    if (shadow || updated.guildId !== config.guildId) return;
+    void moderateEdit(before, updated, client, 750).catch((error) =>
+        logger.error('Link guard edit failed', { messageId: updated.id, error }),
     );
 });
 client.on(Events.MessageCreate, (message) => {

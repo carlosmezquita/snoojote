@@ -46,10 +46,13 @@ jobs:
                   set -euo pipefail
                   [[ "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]
                   test -n "$VPS_HOST"
-                  ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes \
+                  if ! ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes \
                     -o BatchMode=yes -o StrictHostKeyChecking=yes \
                     -o ConnectTimeout=15 -o ServerAliveInterval=15 \
-                    -o ServerAliveCountMax=4 "snoojote@$VPS_HOST" "$DEPLOY_SHA"
+                    -o ServerAliveCountMax=4 "snoojote@$VPS_HOST" "$DEPLOY_SHA" >/dev/null 2>&1; then
+                    echo 'Deployment failed. Inspect private VPS service logs.'
+                    exit 1
+                  fi
             - name: Remove deployment identity
               if: always()
               run: rm -f ~/.ssh/deploy_key

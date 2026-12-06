@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { randomUUID } from 'crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { eq } from 'drizzle-orm';
 import db from '../src/database/db.js';
 import { tickets, ticketWaitEstimateSnapshots } from '../src/database/schema.js';
-import { formatWaitObservationsCsv } from '../src/features/tickets/services/waitTimeExport.js';
+import {
+    formatWaitObservationsCsv,
+    writeWaitObservationsCsv,
+} from '../src/features/tickets/services/waitTimeExport.js';
 
 const ids: number[] = [];
 afterEach(() => {
@@ -21,6 +27,36 @@ function ticket() {
 }
 
 describe('wait observation export', () => {
+    test('neutralizes formula prefixes in exported string fields', () => {
+        const row = ticket();
+        for (const optionId of ['=2+2', '\t+2', ' @SUM(1)', '\r-1']) {
+            const csv = formatWaitObservationsCsv([{ ...row, optionId }], [], at(60));
+            expect(csv).toContain('"' + "'" + optionId + '"');
+        }
+    });
+
+    test('writes separate files in a private directory and rejects unsafe paths', () => {
+        const root = mkdtempSync(join(tmpdir(), 'snoojote-wait-'));
+        try {
+            const first = writeWaitObservationsCsv('first', root);
+            const second = writeWaitObservationsCsv('second', root);
+            expect(first).not.toBe(second);
+            expect(readFileSync(first, 'utf8')).toBe('first');
+            expect(readFileSync(second, 'utf8')).toBe('second');
+            if (process.platform !== 'win32') {
+                const directory = join(root, 'exports');
+                expect(statSync(first).mode & 0o777).toBe(0o600);
+                expect(statSync(directory).mode & 0o777).toBe(0o700);
+                chmodSync(directory, 0o755);
+                expect(() => writeWaitObservationsCsv('third', root)).toThrow('owner-only');
+                const other = mkdtempSync(join(root, 'other-'));
+                symlinkSync(directory, join(other, 'exports'));
+                expect(() => writeWaitObservationsCsv('fourth', other)).toThrow('owner-only');
+            }
+        } finally {
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
     test('includes tickets without forecasts and distinguishes a missing response from zero seconds', () => {
         const pending = ticket();
         const csv = formatWaitObservationsCsv([pending], [], at(60));

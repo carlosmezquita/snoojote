@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from 'bun:test';
 import {
     ChannelType,
+    OverwriteType,
     PermissionFlagsBits,
     PermissionsBitField,
     type Guild,
@@ -24,6 +25,95 @@ import {
 } from '../src/features/moderation/events/verificationReady.js';
 import type { DiscordBot } from '../src/core/client.js';
 import { checkDeparture } from '../src/features/moderation/services/verificationDeparture.js';
+
+test('a member overwrite cannot stand in for the suspect role or inherit its edits', async () => {
+    let edits = 0;
+    const collision = {
+        type: OverwriteType.Member,
+        deny: new PermissionsBitField(PermissionFlagsBits.Administrator),
+    };
+    const channel = {
+        permissionOverwrites: {
+            cache: { get: () => collision },
+            edit: async () => {
+                edits++;
+            },
+        },
+    };
+    await expect(ensureSuspectLock(channel as unknown as GuildChannel)).rejects.toThrow('collides');
+    expect(edits).toBe(0);
+});
+
+test('a transient CAPTCHA send failure is recovered by the next handoff tick without restarting', async () => {
+    const memory = new VerificationStateService();
+    const primary = new VerificationService(memory, {
+        generateCaptchaText: () => 'ABCDE',
+        drawCaptchaImage: async () => Buffer.from('fixture'),
+    });
+    const removed: string[] = [];
+    let creates = 0;
+    const guild = {
+        id: 'retry-send',
+        members: { fetch: async () => member },
+        channels: {
+            fetch: async () => null,
+            create: async ({
+                permissionOverwrites,
+            }: {
+                permissionOverwrites: { type: OverwriteType }[];
+            }) => {
+                expect(permissionOverwrites.map((o) => o.type)).toEqual([
+                    OverwriteType.Role,
+                    OverwriteType.Member,
+                    OverwriteType.Role,
+                    OverwriteType.Member,
+                ]);
+                const id = 'retry-' + ++creates;
+                return {
+                    id,
+                    delete: async () => {
+                        removed.push(id);
+                    },
+                    send: async () => {
+                        if (creates === 1) throw new Error('offline');
+                        return { id: 'replacement' };
+                    },
+                };
+            },
+        },
+    };
+    const member = {
+        id: 'joining',
+        guild,
+        joinedTimestamp: 12345,
+        user: { username: 'joining', createdTimestamp: 100 },
+        roles: { add: async () => {}, cache: { has: () => true } },
+    } as unknown as GuildMember;
+    const client = {
+        user: { id: 'bot' },
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+    } as unknown as DiscordBot;
+    const key = membershipKey(member);
+    const handle = spyOn(verifier, 'handleMemberJoin').mockImplementation(
+        primary.handleMemberJoin.bind(primary),
+    );
+    try {
+        await expect(primary.handleMemberJoin(member, client, 12245)).rejects.toThrow('offline');
+        expect(readVerification(key)).toMatchObject({ status: 'pending', challenge: null });
+        expect(removed).toEqual(['retry-1']);
+        await drainQuarantines(member.guild, client);
+        await drainQuarantines(member.guild, client);
+        expect(creates).toBe(2);
+        expect(JSON.parse(readVerification(key)!.challenge!)).toMatchObject({
+            mainMsgId: 'replacement',
+            channelId: 'retry-2',
+        });
+    } finally {
+        handle.mockRestore();
+        memory.get(member.id, guild.id)?.timeouts.forEach(clearTimeout);
+        saveVerification(key, undefined, true);
+    }
+});
 
 for (const stage of ['create', 'send']) {
     test(`a departure during CAPTCHA ${stage} removes the unfinished channel without reviving the journal`, async () => {
@@ -76,6 +166,64 @@ for (const stage of ['create', 'send']) {
     });
 }
 
+test('a failed timeout lookup keeps the expired challenge and schedules a fresh check', async () => {
+    let lookups = 0;
+    let deletions = 0;
+    const channel = {
+        id: 'timeout-channel',
+        type: ChannelType.GuildText,
+        delete: async () => {
+            deletions++;
+        },
+    };
+    const guild = {
+        id: 'retry-timeout',
+        channels: { fetch: async (id: string) => (id === channel.id ? channel : null) },
+        members: {
+            fetch: async () => {
+                lookups++;
+                throw new Error('temporary outage');
+            },
+        },
+    };
+    const member = {
+        guild,
+        id: 'timeout-user',
+        joinedTimestamp: 200,
+        roles: { cache: { has: () => true } },
+    } as unknown as GuildMember;
+    const key = membershipKey(member);
+    saveVerification(key, {
+        guildId: guild.id,
+        channelId: channel.id,
+        challengeId: 'opaque',
+        mainMsgId: 'msg',
+        warningMsgId: null,
+        answer: 'TEST',
+        expiresAt: Date.now() - 1,
+        attempts: 1,
+        processing: false,
+        timeouts: [],
+        manual: null,
+    });
+    const client = {
+        logger: { warn: () => {}, info: () => {}, error: () => {} },
+    } as unknown as DiscordBot;
+    const memory = new VerificationStateService();
+    const primary = new VerificationService(memory);
+    try {
+        await primary.handleMemberJoin(member, client, 100);
+        for (let i = 0; i < 100 && lookups === 0; i++) await Bun.sleep(5);
+        expect(lookups).toBe(1);
+        expect(deletions).toBe(0);
+        expect(readVerification(key)?.status).toBe('pending');
+        expect(memory.get(member.id, guild.id)?.timeouts).toHaveLength(2);
+    } finally {
+        memory.get(member.id, guild.id)?.timeouts.forEach(clearTimeout);
+        saveVerification(key, undefined, true);
+    }
+});
+
 test('a restarted verifier restores the same membership, challenge, attempts and deadline', async () => {
     const guild = {
         id: 'recovery',
@@ -123,7 +271,10 @@ test('a restarted verifier restores the same membership, challenge, attempts and
 
 test('reconciliation locks a new channel with a partial deny and leaves older channels alone', async () => {
     let edits = 0;
-    const partial = { deny: new PermissionsBitField(PermissionFlagsBits.ViewChannel) };
+    const partial = {
+        type: OverwriteType.Role,
+        deny: new PermissionsBitField(PermissionFlagsBits.ViewChannel),
+    };
     const channel = {
         createdTimestamp: 20,
         permissionOverwrites: {

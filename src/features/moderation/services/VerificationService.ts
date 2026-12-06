@@ -4,6 +4,7 @@ import { canChallenge } from './manualChallenge.js';
 import {
     type GuildMember,
     ChannelType,
+    OverwriteType,
     PermissionFlagsBits,
     ActionRowBuilder,
     ButtonBuilder,
@@ -547,14 +548,17 @@ export class VerificationService {
             permissionOverwrites: [
                 {
                     id: guild.id,
+                    type: OverwriteType.Role,
                     deny: [PermissionFlagsBits.ViewChannel],
                 },
                 {
                     id: client.user!.id,
+                    type: OverwriteType.Member,
                     allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
                 },
                 {
                     id: this.MOD_ROLE_ID,
+                    type: OverwriteType.Role,
                     allow: [
                         PermissionFlagsBits.ViewChannel,
                         PermissionFlagsBits.SendMessages,
@@ -563,6 +567,7 @@ export class VerificationService {
                 },
                 {
                     id: member.id,
+                    type: OverwriteType.Member,
                     allow: [PermissionFlagsBits.ViewChannel],
                     deny: [
                         PermissionFlagsBits.SendMessages,
@@ -656,16 +661,25 @@ export class VerificationService {
                 );
                 return;
             }
-            const currentMember = await member.guild.members
-                .fetch({ user: member.id, force: true })
-                .catch((error) => {
-                    client.logger.warn('Failed to fetch member for verification timeout', {
+            let currentMember: GuildMember | null;
+            try {
+                currentMember = await member.guild.members.fetch({ user: member.id, force: true });
+            } catch (error) {
+                if (error && typeof error === 'object' && 'code' in error && error.code === 10007) {
+                    currentMember = null;
+                } else {
+                    // A temporary Discord failure is not evidence of a departure.
+                    // Keep the original deadline and revalidate before acting.
+                    client.logger.warn('Verification timeout lookup failed; will retry', {
                         userId: member.id,
                         guildId: member.guild.id,
                         error,
                     });
-                    return null;
-                });
+                    if (this.state.get(member.id, member.guild.id) === state)
+                        state.timeouts.push(setTimeout(expire, 30_000));
+                    return;
+                }
+            }
             try {
                 if (this.state.get(member.id, member.guild.id) !== state || state.processing)
                     return;

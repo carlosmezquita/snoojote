@@ -2,7 +2,7 @@ import type { Client } from 'discord.js';
 import { sqlite } from '../../../database/db.js';
 import logger from '../../../utils/logger.js';
 import { actionsFor } from '../events/linkSpam.js';
-import { enforceLink, retentionMs, type LinkEvent } from './linkSpamJournal.js';
+import { enforceLink, pruneLinks, retentionMs, type LinkEvent } from './linkSpamJournal.js';
 
 export function startLinkRecovery(client: Client) {
     let busy = false;
@@ -11,14 +11,14 @@ export function startLinkRecovery(client: Client) {
         busy = true;
         try {
             const now = Date.now();
-            sqlite.run('DELETE FROM link_spam_events WHERE done=1 AND observed_at<?', [
-                now - retentionMs,
-            ]);
+            const { pending, review } = pruneLinks(now);
+            if (pending || review)
+                logger.warn('Expired unresolved link moderation records', { pending, review });
             const rows = sqlite
-                .query<LinkEvent & { count: number; claimed: number }, [number]>(
-                    'SELECT message_id as messageId,guild_id as guildId,user_id as userId,channel_id as channelId,observed_at as observedAt,count,claimed FROM link_spam_events WHERE done=0 AND observed_at<? ORDER BY observed_at LIMIT 100',
+                .query<LinkEvent & { count: number; claimed: number }, [number, number]>(
+                    'SELECT message_id as messageId,guild_id as guildId,user_id as userId,channel_id as channelId,observed_at as observedAt,count,claimed FROM link_spam_events WHERE done=0 AND observed_at>=? AND observed_at<? ORDER BY observed_at LIMIT 100',
                 )
-                .all(now - 60_000);
+                .all(now - retentionMs, now - 60_000);
             for (const row of rows) {
                 try {
                     if (now - row.observedAt > 300_000 && row.count === 4 && !(row.claimed & 2)) {

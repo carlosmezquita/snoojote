@@ -202,7 +202,7 @@ export const execute = async (interaction: ChatInputCommandInteraction, client: 
             await interaction.editReply(`${target.toString()} retirado del ticket.`);
         }
     } catch (error) {
-        client.logger.error(`Ticket command error: ${error}`);
+        client.logger.error('Ticket command error', { error });
         await interaction.editReply('No se pudo completar la acción del ticket.');
     }
 };

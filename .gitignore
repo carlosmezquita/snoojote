@@ -39,4 +39,6 @@ yarn-error.log*
 data/
 /src/generated/prisma
 /logs
+/exports/
+/wait-observations*.csv
 .jules/
