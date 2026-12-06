@@ -73,6 +73,7 @@ test('rejects integrity changes and non-registry tuples before contacting npm', 
         lock({ a: ['pkg@1.2.3', 'https://example.org/other.tgz', {}, digest] }),
         lock({ a: ['pkg@file:../local', {}] }),
         lock({ a: tuple('../path@1.0.0') }),
+        lock({ a: tuple('@vendor/pkg/extra@1.0.0') }),
         lock({ a: tuple('pkg@latest') }),
     ]) {
         await expect(checkReleaseAge(base, bad, offline, now)).rejects.toThrow(

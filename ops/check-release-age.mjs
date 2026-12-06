@@ -71,7 +71,7 @@ export async function checkReleaseAge(
 
     for (const [name, versions] of pending) {
         const response = await fetchRegistry(
-            'https://registry.npmjs.org/' + name.replace('/', '%2F'),
+            'https://registry.npmjs.org/' + name.replaceAll('/', '%2F'),
             {
                 redirect: 'error',
                 signal: AbortSignal.timeout(15_000),
